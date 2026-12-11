@@ -1,27 +1,42 @@
 {{define "content"}}
 <div class="page-head">
   <div>
-    <h1>SFTP 文件预览</h1>
-    <p class="lead">SFTP 作为预留能力：当前版本仅支持建立 SFTP 会话与只读浏览目录，上传/下载/编辑尚未开放。</p>
+    <h1>SFTP 文件浏览</h1>
+    <p class="lead">只读浏览远端文件系统：支持目录导航与文本预览（单次最多读取 64 KiB，超过 2 MiB 的文件不读取）；上传/下载/编辑尚未开放。</p>
   </div>
+  <form method="post" action="/sftp/test" class="inline">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <button type="submit" class="btn btn-primary">测试 SFTP 会话</button>
+  </form>
 </div>
 
+{{if .Error}}<p class="flash flash-error inline-error">{{.Error}}</p>{{end}}
+
 <section class="card">
-  <div class="row-actions">
-    <form method="post" action="/sftp/test" class="inline">
-      <input type="hidden" name="csrf" value="{{.CSRF}}">
-      <button type="submit" class="btn btn-primary">测试 SFTP 会话</button>
-    </form>
-  </div>
-  {{if .Error}}<p class="flash flash-error inline-error">{{.Error}}</p>{{end}}
-  {{if .OK}}
-  <p class="muted">当前目录：<code>{{.Cwd}}</code></p>
+  <form method="get" action="/sftp" class="row-actions">
+    <input name="path" type="text" value="{{.Path}}" placeholder="/etc" class="grow" aria-label="远端目录">
+    <button class="btn btn-ghost" type="submit">前往</button>
+  </form>
+  {{if .Path}}<p class="muted">当前目录：<code>{{.Path}}</code>{{if .Parent}} · <a href="/sftp?path={{.Parent | urlquery}}">返回上级</a>{{end}}</p>{{end}}
+
+  {{if .Previewed}}
+  <h2>{{.Preview.Path}}</h2>
+  <p class="muted small">大小 {{.Preview.Size}} 字节 · 权限 <code>{{.Preview.Mode}}</code> · 修改时间 {{timefmt .Preview.ModTime}}{{if .Preview.Truncated}} · 仅显示前 64 KiB{{end}}</p>
+  {{if .Preview.TooLarge}}
+    <p class="flash flash-warning inline-error">文件超过 2 MiB，已跳过读取。</p>
+  {{else if .Preview.Binary}}
+    <p class="flash flash-warning inline-error">检测到二进制内容，不展示正文。</p>
+  {{else}}
+    <pre class="file-preview">{{.Preview.Text}}</pre>
+  {{end}}
+  <p><a class="btn btn-ghost btn-sm" href="/sftp?path={{pathdir .Preview.Path | urlquery}}">返回所在目录</a></p>
+  {{else if .OK}}
   <table class="table">
     <thead><tr><th>名称</th><th class="right">大小</th><th>权限</th><th>修改时间</th></tr></thead>
     <tbody>
       {{range .Entries}}
       <tr>
-        <td>{{if .IsDir}}<span class="folder">📁</span> {{.Name}}/{{else}}{{.Name}}{{end}}</td>
+        <td>{{if .IsDir}}<span class="folder">📁</span> <a href="/sftp?path={{.Path | urlquery}}">{{.Name}}/</a>{{else}}<a href="/sftp/view?path={{.Path | urlquery}}">{{.Name}}</a>{{end}}</td>
         <td class="right">{{if .IsDir}}—{{else}}{{.Size}}{{end}}</td>
         <td><code>{{.Mode}}</code></td>
         <td class="muted small">{{timefmt .ModTime}}</td>
@@ -30,7 +45,7 @@
     </tbody>
   </table>
   {{else if not .Error}}
-  <p class="muted">点击“测试 SFTP 会话”验证连接并列出主目录内容。</p>
+  <p class="muted">输入目录并点击“前往”浏览远端文件系统；点击文件名可只读预览内容。</p>
   {{end}}
 </section>
 {{end}}

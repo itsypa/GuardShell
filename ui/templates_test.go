@@ -133,12 +133,23 @@ func TestTemplatesRenderAllPages(t *testing.T) {
 	})
 
 	renderTemplate(t, "sftp", sftpData{
-		pageBase: page("SFTP 文件预览", "sftp", "root@192.0.2.1:22"),
+		pageBase: page("SFTP 文件浏览", "sftp", "root@192.0.2.1:22"),
+		Path:     "/root",
+		Parent:   "/",
 		OK:       true,
-		Cwd:      "/root",
 		Entries: []filemgr.Entry{
 			{Name: "logs", Path: "/root/logs", Mode: "drwxr-xr-x", IsDir: true, ModTime: time.Now()},
 			{Name: "a.txt", Path: "/root/a.txt", Size: 1024, Mode: "-rw-r--r--", ModTime: time.Now()},
+		},
+	})
+	renderTemplate(t, "sftp", sftpData{
+		pageBase:  page("SFTP 文件预览", "sftp", "root@192.0.2.1:22"),
+		Path:      "/etc/os-release",
+		Previewed: true,
+		OK:        true,
+		Preview: &filemgr.Preview{
+			Path: "/etc/os-release", Size: 128, Mode: "-rw-r--r--",
+			ModTime: time.Now(), Text: "NAME=Ubuntu\nVERSION=24.04\n",
 		},
 	})
 

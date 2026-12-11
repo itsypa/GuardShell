@@ -41,7 +41,7 @@ internal/sshconn/
   manager.go                连接缓存、复用、空闲回收、并发互斥
   knownhosts.go             TOFU 主机密钥校验、指纹展示、known_hosts 读写
   executor.go               单连接命令执行（超时、输出合并）
-  sftp.go                   SFTP 只读列表
+  sftp.go                   SFTP 只读目录列表与文件预览
 internal/security/
   runner.go                 Runner 接口与结果结构（统一 sudo 执行入口）
   sshd.go                   sshd 状态探测、配置改写、端口变更（含回滚）
@@ -50,16 +50,14 @@ internal/security/
   info.go                   主机信息汇总
   validate.go               端口 / IP / 网段 / jail / 参数白名单校验
 internal/filemgr/
-  filemgr.go                远程文件列表与大小统计（只读）
+  filemgr.go                远程目录列表、二进制识别、文本预览（只读，不落盘）
 ui/
   server.go                 HTTP 路由、会话、CSRF、Host 校验、安全响应头、审计
   handlers.go               连接、总览、SSH、fail2ban、防火墙页面
-  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单
-  handlers_terminal.go      终端命令执行
-  handlers_sftp.go          SFTP 列表
+  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单、终端执行、SFTP 浏览与预览
   store.go                  profiles.json（不保存密码）与 audit.log
   template_funcs.go         模板辅助函数
-  templates/*.html          base + 7 个页面模板
+  templates/*.html          base + 8 个页面模板
   static/style.css, app.js  样式与前端交互（确认对话框、防重复提交）
 ```
 
@@ -86,10 +84,10 @@ ui/
 ### 4.3 sshd 配置修改
 
 - `sshd` 对多数指令采用**首次出现生效**；改写时只改 Match 之前的首个全局指令，重复项注释为 `# GuardShell: 已注释重复的 ...`。
-- 修改前把原文件备份到 `/etc/ssh/guard_shell_backups/`（时间戳命名），`sshd -t` 失败自动恢复。
+- 修改前在原目录备份为 `sshd_config.guardshell-<时间戳>.bak`，`sshd -t` 失败自动恢复；恢复默认配置使用最早一份备份。
 - 改后执行 `sshd -T` 复核生效值；与期望不符则回滚并报错。
-- 兼容 `ssh.service` 与 `ssh.socket`：socket 激活时提示“重启后已有会话会保留”，并检查监听端口。
-- 端口变更顺序：与当前端口相同则幂等返回；若新端口已被 `ss/netstat` 检测到监听则拒绝 → 防火墙自动放行新端口（firewalld/ufw/iptables，尽力而为；失败给出醒目警告）→ 写配置 → `sshd -t` → 重启/`daemon-reload` → 检查监听；**失败自动回滚配置与防火墙规则**。关闭密码登录时提示保留当前会话并用密钥新开会话验证。
+- 兼容 `ssh.service` 与 systemd 套接字激活（Ubuntu 24.04 默认使用 `ssh.socket`）。socket 模式下改端口会写 `/etc/systemd/system/ssh.socket.d/guardshell.conf`（`ListenStream=` 重置后追加新端口），先 `systemctl stop ssh.service` 再 `systemctl restart ssh.socket`，由下一次连接重新激活 sshd；`sshd -t` 前会确保 `/run/sshd` 存在（服务停止后该目录会被清理）。已有会话因 `KillMode=process` 通常保持，但新连接必须使用新端口。
+- 端口变更顺序：与当前端口相同则幂等返回；若新端口已被 `ss/netstat` 检测到监听则拒绝 → 防火墙自动放行新端口（firewalld/ufw/iptables，尽力而为；失败给出醒目警告）→ 写配置 → `sshd -t` → 重启/`daemon-reload`（socket 模式见上）→ 以 `ss` 校验新端口监听；**失败自动回滚配置、socket 覆盖与防火墙规则**。关闭密码登录时提示保留当前会话并用密钥新开会话验证。
 
 ### 4.4 fail2ban
 
@@ -135,16 +133,27 @@ go test ./...
 
 ### 5.3 未在此环境验证的部分
 
-本机没有 root Linux、Docker 或 sshd，以下路径只做了代码级校验，需要在真实 Ubuntu/CentOS 服务器上复验：
+开发机为 Windows，主体测试通过内置 SSH 服务器完成；另在 WSL2（Ubuntu 24.04，systemd + OpenSSH 9.6 + fail2ban）中做了真实环境实测：
 
-- 非 root 且无 sudo、SSH 端口非 22、只允许密钥登录的真实环境；
-- firewalld/ufw/iptables 的实际封禁与放行、fail2ban 实际封禁/解封与白名单；
-- 修改 sshd 端口/重启服务/恢复备份、密码登录关闭后的真实连通性；
-- Docker 容器内 iptables 由宿主机管理时的提示是否足够醒目。
+已实测通过：
+
+- 真实 sshd 密码登录、TOFU 指纹确认、会话保持与总览信息；
+- 终端真实命令（uid、架构）、SFTP 目录导航/`/etc/os-release` 文本预览/`/bin/ls` 二进制识别；
+- fail2ban 真实 jail 状态、UI 封禁 203.0.113.9（`fail2ban-client` 确认）与解封（列表恢复为空）；
+- iptables 真实规则写入/移除、自锁保护（拒绝封禁 127.0.0.1）；
+- 无密钥时拒绝关闭密码登录且远端 sshd 保持 `passwordauthentication yes`；
+- `ssh.socket` 激活模式下 22 → 2222 → 22 端口切换，`ss` 显示监听变化且配置/覆盖文件正确回滚。
+
+仍需在真实服务器复验：
+
+- 非 root 且无 sudo、初始端口非 22、只允许密钥登录的生产环境；
+- firewalld/ufw 的封禁与放行（本次仅验证 iptables）；
+- Docker 容器内 iptables 由宿主机管理时的提示是否足够醒目；
+- 多用户并发下配置备份与回滚的互斥（当前按单次操作隔离）。
 
 ## 6. 已知限制与后续工作
 
-1. **SFTP 仅只读列表**：未实现上传/下载/删除；后续可加下载与校验，上传需配额与覆盖确认。
+1. **SFTP 只读**：支持目录导航、文本预览（≤64 KiB，超过 2 MiB 不读取）与二进制识别；未实现上传/下载/删除。后续可加下载与校验，上传需配额与覆盖确认。
 2. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
 3. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
 4. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
@@ -153,3 +162,4 @@ go test ./...
 ## 7. 变更记录
 
 - 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。
+- 2026-12-11：WSL2 + Ubuntu 24.04 真实环境实测；补齐 SFTP 目录导航与预览；修复 `ssh.socket` 激活模式端口切换（socket 覆盖目录、停止服务后 `/run/sshd` 缺失导致 `sshd -t` 失败）与重启逻辑，22↔2222 往返验证通过。

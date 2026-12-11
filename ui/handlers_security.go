@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"net/http"
+	"path"
 	"strings"
 
 	"ssh-security-panel/internal/filemgr"
@@ -347,10 +348,25 @@ func (s *Server) handleTerminalRun(w http.ResponseWriter, r *http.Request) {
 
 type sftpData struct {
 	pageBase
-	Cwd     string
-	Entries []filemgr.Entry
-	Error   string
-	OK      bool
+	Path      string
+	Parent    string
+	Entries   []filemgr.Entry
+	Preview   *filemgr.Preview
+	Previewed bool
+	Error     string
+	OK        bool
+}
+
+// sftpTarget 解析用户请求的远端绝对路径，缺省为家目录。
+func sftpTarget(r *http.Request, home string) (string, error) {
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
+	if p == "" {
+		return home, nil
+	}
+	if !strings.HasPrefix(p, "/") {
+		return "", errors.New("请输入以 / 开头的绝对路径")
+	}
+	return path.Clean(p), nil
 }
 
 func (s *Server) handleSFTPPage(w http.ResponseWriter, r *http.Request) {
@@ -358,7 +374,7 @@ func (s *Server) handleSFTPPage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	data := sftpData{pageBase: s.dataFor(sess, conn, "SFTP 文件预览", "sftp")}
+	data := sftpData{pageBase: s.dataFor(sess, conn, "SFTP 文件浏览", "sftp")}
 	client, err := filemgr.New(conn.Client)
 	if err != nil {
 		data.Error = err.Error()
@@ -366,20 +382,67 @@ func (s *Server) handleSFTPPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer client.Close()
-	cwd, err := client.Getwd()
+
+	home, err := client.Getwd()
 	if err != nil {
 		data.Error = err.Error()
 		s.render(w, "sftp", data)
 		return
 	}
-	entries, err := client.List(cwd)
+	target, err := sftpTarget(r, home)
 	if err != nil {
 		data.Error = err.Error()
+		data.Path = home
 		s.render(w, "sftp", data)
 		return
 	}
-	data.Cwd = cwd
+	entries, err := client.List(target)
+	if err != nil {
+		data.Error = err.Error()
+		data.Path = target
+		s.render(w, "sftp", data)
+		return
+	}
+	data.Path = target
+	if target != "/" {
+		data.Parent = path.Dir(target)
+	}
 	data.Entries = entries
+	data.OK = true
+	s.render(w, "sftp", data)
+}
+
+func (s *Server) handleSFTPView(w http.ResponseWriter, r *http.Request) {
+	sess, conn, ok := s.connFor(w, r)
+	if !ok {
+		return
+	}
+	data := sftpData{pageBase: s.dataFor(sess, conn, "SFTP 文件预览", "sftp")}
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
+	if p == "" || !strings.HasPrefix(p, "/") {
+		data.Error = "缺少有效的绝对文件路径"
+		s.render(w, "sftp", data)
+		return
+	}
+	p = path.Clean(p)
+	data.Path = p
+
+	client, err := filemgr.New(conn.Client)
+	if err != nil {
+		data.Error = err.Error()
+		s.render(w, "sftp", data)
+		return
+	}
+	defer client.Close()
+
+	pv, err := client.PreviewFile(p, filemgr.DefaultPreviewBytes)
+	if err != nil {
+		data.Error = err.Error()
+		s.render(w, "sftp", data)
+		return
+	}
+	data.Preview = pv
+	data.Previewed = true
 	data.OK = true
 	s.render(w, "sftp", data)
 }

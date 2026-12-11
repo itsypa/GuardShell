@@ -342,3 +342,20 @@ pre.code.output { max-height: 640px; }
   .page-head { flex-direction: column; }
   .footer { flex-direction: column; align-items: flex-start; }
 }
+
+/* SFTP 只读预览 */
+.file-preview {
+  max-height: 520px;
+  overflow: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0b1020;
+  color: #dbe4ff;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.grow { flex: 1 1 auto; min-width: 200px; }

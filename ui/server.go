@@ -132,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /terminal/run", s.handleTerminalRun)
 
 	mux.HandleFunc("GET /sftp", s.handleSFTPPage)
+	mux.HandleFunc("GET /sftp/view", s.handleSFTPView)
 	mux.HandleFunc("POST /sftp/test", s.handleSFTPTest)
 
 	mux.HandleFunc("GET /audit", s.handleAuditPage)

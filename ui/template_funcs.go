@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"os"
+	"path"
 	"strings"
 	"time"
 )
@@ -22,8 +23,9 @@ func templateFuncs() template.FuncMap {
 			}
 			return s
 		},
-		"join":  strings.Join,
-		"lower": strings.ToLower,
+		"join":    strings.Join,
+		"lower":   strings.ToLower,
+		"pathdir": path.Dir,
 		"timefmt": func(v any) string {
 			switch t := v.(type) {
 			case time.Time:

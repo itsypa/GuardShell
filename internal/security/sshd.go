@@ -112,6 +112,12 @@ func listeningPorts(r Runner) (map[int]bool, bool) {
 	return nil, false
 }
 
+// ensureSSHDPrivSep 确保 sshd 特权分离目录存在。
+// sshd -t/-T 在服务停止后（例如套接字激活模式）会因缺少 /run/sshd 而直接失败。
+func ensureSSHDPrivSep(r Runner) {
+	_, _ = run(r, sudoSh("mkdir -p /run/sshd && chmod 0755 /run/sshd && chown root:root /run/sshd"))
+}
+
 // sshdEffective 执行 sshd -T 获取最终生效配置。
 func sshdEffective(r Runner, sshd string) (map[string][]string, string, error) {
 	out, err := run(r, sudoSh(sshd+" -T"))
@@ -479,6 +485,16 @@ func serviceCandidates(r Runner) []string {
 
 // restartSSHDService 依次尝试 sshd / ssh，兼容不同发行版的单元名。
 func restartSSHDService(r Runner) (string, error) {
+	// systemd 套接字激活（Ubuntu 24.04 等默认）：ssh.service 由 ssh.socket 拉起，
+	// 手工 restart ssh.service 不会重新获得监听 FD，会与 socket 抢端口。
+	// 正确做法是停止服务、重启 socket，由下一次连接重新激活并读取最新配置。
+	if systemdPresent(r) && activeUnitNoSudo(r, "ssh.socket") {
+		_, _ = run(r, sudoSh("systemctl stop ssh.service"))
+		if _, err := run(r, sudoSh("systemctl restart ssh.socket")); err != nil {
+			return "ssh.socket", err
+		}
+		return "ssh.socket", nil
+	}
 	var lastErr error
 	if systemdPresent(r) {
 		for _, unit := range serviceCandidates(r) {
@@ -540,6 +556,7 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 	if err := ValidatePort(port); err != nil {
 		return nil, err
 	}
+	ensureSSHDPrivSep(r)
 	res := &Result{Message: fmt.Sprintf("SSH 端口已切换为 %d", port)}
 
 	text, exists, err := readFile(r, sshdConfigPath)
@@ -605,10 +622,14 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 		}
 	}
 
-	socketMode := activeUnitNoSudo(r, "ssh.socket") && !activeUnitNoSudo(r, "ssh.service")
+	socketMode := activeUnitNoSudo(r, "ssh.socket")
 	if socketMode {
-		res.AddStep("检测到 ssh.socket 套接字激活模式，写入 socket 覆盖配置")
+		res.AddStep("检测到 ssh.socket 套接字激活模式，写入 socket 监听覆盖配置")
 		dropIn := fmt.Sprintf("[Socket]\nListenStream=\nListenStream=%d\n", port)
+		if _, err := run(r, sudoSh("mkdir -p /etc/systemd/system/ssh.socket.d")); err != nil {
+			_ = restoreFile(r, backup, sshdConfigPath)
+			return nil, fmt.Errorf("创建 ssh.socket 覆盖目录失败: %w", err)
+		}
 		if err := writeFileRoot(r, sshSocketDropIn, dropIn); err != nil {
 			_ = restoreFile(r, backup, sshdConfigPath)
 			return nil, err
@@ -618,11 +639,14 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 			_ = restoreFile(r, backup, sshdConfigPath)
 			return nil, fmt.Errorf("systemctl daemon-reload 失败: %w", err)
 		}
-		if _, err := run(r, sudoSh("systemctl restart ssh.socket")); err != nil {
+		if _, err := restartSSHDService(r); err != nil {
 			_ = removeFileRoot(r, sshSocketDropIn)
+			_, _ = run(r, sudoSh("systemctl daemon-reload"))
+			_, _ = run(r, sudoSh("systemctl restart ssh.socket"))
 			_ = restoreFile(r, backup, sshdConfigPath)
 			return nil, fmt.Errorf("重启 ssh.socket 失败，已回滚: %w", err)
 		}
+		res.AddStep("ssh.socket 已重启，新监听端口 %d", port)
 	} else {
 		if _, err := restartSSHDService(r); err != nil {
 			_ = restoreFile(r, backup, sshdConfigPath)
@@ -658,18 +682,23 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 	}
 
 	if !ok {
+		_ = restoreFile(r, backup, sshdConfigPath)
 		if socketMode {
 			_ = removeFileRoot(r, sshSocketDropIn)
 			_, _ = run(r, sudoSh("systemctl daemon-reload"))
 			_, _ = run(r, sudoSh("systemctl restart ssh.socket"))
+		} else {
+			_, _ = restartSSHDService(r)
 		}
-		_ = restoreFile(r, backup, sshdConfigPath)
-		_, _ = restartSSHDService(r)
 		return nil, fmt.Errorf("新端口 %d 未处于监听状态，已自动回滚到原配置（备份: %s）", port, backup)
 	}
 
 	res.AddStep("已确认端口 %d 处于监听状态", port)
-	res.AddWarning("当前会话不会被断开，但新连接必须使用端口 %d", port)
+	if socketMode {
+		res.AddWarning("套接字激活模式下现有连接通常保持，但新连接必须使用端口 %d", port)
+	} else {
+		res.AddWarning("当前会话不会被断开，但新连接必须使用端口 %d", port)
+	}
 	res.AddWarning("建议保留当前终端，另开一个终端验证新端口可登录后再关闭旧会话")
 	return res, nil
 }
@@ -698,6 +727,7 @@ func yesNo(v bool) string {
 
 // setAuth 统一处理认证方式变更，包含互锁保护、校验与回滚。
 func setAuth(r Runner, key string, enable, force bool) (*Result, error) {
+	ensureSSHDPrivSep(r)
 	st, err := ReportSSH(r)
 	if err != nil {
 		return nil, err
