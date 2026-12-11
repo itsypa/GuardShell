@@ -1,7 +1,8 @@
-// GuardShell 是一个本地运行的 SSH 安全运维面板。
+// GuardShell 是一个本地运行的 SSH 安全运维桌面应用。
 //
-// 它以浏览器作为界面，通过 SSH 管理远端服务器的 sshd 配置、Fail2ban
-// 和防火墙规则；所有凭据只保存在本机内存中，所有修改都会备份并支持回滚。
+// 它使用原生窗口（Windows WebView2）作为界面，通过 SSH 管理远端服务器的
+// sshd 配置、Fail2ban 和防火墙规则；所有凭据只保存在本机内存中，
+// 所有修改都会备份并支持回滚。
 package main
 
 import (
@@ -35,7 +36,8 @@ func main() {
 		auditPath       = flag.String("audit", "", "审计日志路径（默认用户配置目录）")
 		operationTimout = flag.Duration("timeout", 30*time.Second, "单条远端命令超时时间")
 		idleTimeout     = flag.Duration("idle-timeout", 12*time.Hour, "缓存 SSH 连接的空闲回收时间")
-		noBrowser       = flag.Bool("no-browser", false, "启动后不自动打开浏览器")
+		noBrowser       = flag.Bool("no-browser", false, "仅启动本地服务，不打开桌面窗口或浏览器")
+		desktopMode     = flag.Bool("desktop", true, "使用内置桌面窗口（Windows WebView2）；关闭后改用默认浏览器")
 		allowRemote     = flag.Bool("allow-remote", false, "允许监听非回环地址（不推荐）")
 		showVersion     = flag.Bool("version", false, "打印版本并退出")
 	)
@@ -59,13 +61,16 @@ func main() {
 		AuditPath:        *auditPath,
 		Version:          version,
 	}
-	if err := run(opts, *noBrowser, logger); err != nil {
+	if err := run(opts, *noBrowser, *desktopMode, logger); err != nil {
 		logger.Error("GuardShell 退出", "err", err)
+		if *desktopMode && !*noBrowser {
+			showFatal("GuardShell 启动失败", err.Error())
+		}
 		os.Exit(1)
 	}
 }
 
-func run(opts ui.Options, noBrowser bool, logger *slog.Logger) error {
+func run(opts ui.Options, headless, desktopMode bool, logger *slog.Logger) error {
 	lis, err := net.Listen("tcp", opts.Addr)
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", opts.Addr, err)
@@ -126,18 +131,54 @@ func run(opts ui.Options, noBrowser bool, logger *slog.Logger) error {
 		}
 	}()
 
-	if !noBrowser {
-		go openBrowser("http://" + lis.Addr().String())
-	}
+	baseURL := "http://" + lis.Addr().String()
+	waitHTTPReady(baseURL, 5*time.Second)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	select {
-	case <-ctx.Done():
-		logger.Info("收到退出信号，正在关闭…")
-	case err := <-errCh:
-		return err
+	// 桌面窗口：WebView2 的窗口与消息循环必须固定在主 goroutine 的 OS 线程上运行，
+	// 因此这里同步创建并 Run，退出信号只调用线程安全的 Terminate。
+	var win *desktopWindow
+	if !headless {
+		if desktopMode {
+			w, derr := newDesktopWindow(baseURL)
+			if derr != nil {
+				logger.Warn("内置桌面窗口不可用，改用默认浏览器", "err", derr)
+				go openBrowser(baseURL)
+			} else {
+				win = w
+			}
+		} else {
+			go openBrowser(baseURL)
+		}
+	}
+
+	if win != nil {
+		go func() {
+			<-ctx.Done()
+			logger.Info("收到退出信号，正在关闭窗口…")
+			win.Terminate()
+		}()
+		go func() {
+			select {
+			case err := <-errCh:
+				logger.Error("HTTP 服务异常退出", "err", err)
+				win.Terminate()
+			case <-ctx.Done():
+			}
+		}()
+		logger.Info("桌面窗口已打开")
+		win.Run()
+		logger.Info("桌面窗口已关闭，正在退出…")
+		win.Destroy()
+	} else {
+		select {
+		case <-ctx.Done():
+			logger.Info("收到退出信号，正在关闭…")
+		case err := <-errCh:
+			return err
+		}
 	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -174,6 +215,20 @@ func filepathDir(p string) string {
 		return p[:i]
 	}
 	return ""
+}
+
+// waitHTTPReady 等待本地服务就绪，避免桌面窗口先于 HTTP 服务加载而显示连接错误。
+func waitHTTPReady(url string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url + "/favicon.ico")
+		if err == nil {
+			_ = resp.Body.Close()
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // openBrowser 尽最大努力打开系统默认浏览器；失败不影响服务运行。

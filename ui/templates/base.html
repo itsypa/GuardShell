@@ -15,38 +15,48 @@
     <a class="dock-brand" href="{{if .ConnLabel}}/dashboard{{else}}/{{end}}" title="GuardShell v{{.Version}}">
       <span class="brand-mark">GS</span>
     </a>
-    {{if .ConnLabel}}
     <nav class="dock-nav" aria-label="主导航">
-      <a href="/dashboard" class="dock-item {{if eq .Active "dashboard"}}active{{end}}" title="总览">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/></svg></span>
-        <span class="dock-label">总览</span>
-      </a>
-      <a href="/ssh" class="dock-item {{if eq .Active "ssh"}}active{{end}}" title="SSH 加固">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="M9.5 12.2l1.8 1.8 3.4-4"/></svg></span>
-        <span class="dock-label">加固</span>
-      </a>
-      <a href="/fail2ban" class="dock-item {{if eq .Active "fail2ban"}}active{{end}}" title="Fail2ban">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M6.4 6.4l11.2 11.2"/></svg></span>
-        <span class="dock-label">拉黑</span>
-      </a>
-      <a href="/firewall" class="dock-item {{if eq .Active "firewall"}}active{{end}}" title="防火墙">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.5h17M3.5 15.5h17M8.5 3.5v17M15.5 3.5v17"/><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/></svg></span>
-        <span class="dock-label">防火墙</span>
-      </a>
-      <a href="/terminal" class="dock-item {{if eq .Active "terminal"}}active{{end}}" title="命令终端">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7.5 9.5l3 2.5-3 2.5M13 15h4"/></svg></span>
-        <span class="dock-label">终端</span>
-      </a>
-      <a href="/sftp" class="dock-item {{if eq .Active "sftp"}}active{{end}}" title="SFTP 文件管理">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10.5Z"/></svg></span>
-        <span class="dock-label">文件</span>
-      </a>
-      <a href="/audit" class="dock-item {{if eq .Active "audit"}}active{{end}}" title="审计日志">
-        <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M8 8.5h8M8 12.5h8M8 16.5h5"/></svg></span>
-        <span class="dock-label">审计</span>
-      </a>
+      <div class="dock-group">
+        <span class="dock-group-label">主机</span>
+        <a href="/dashboard" class="dock-item {{if eq .Active "dashboard"}}active{{end}}" title="总览">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/></svg></span>
+          <span class="dock-label">总览</span>
+        </a>
+      </div>
+      <div class="dock-group">
+        <span class="dock-group-label">SSH</span>
+        <a href="/ssh" class="dock-item {{if eq .Active "ssh"}}active{{end}}" title="SSH 加固">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.5c0 4.6 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.9 7.5-9.5V6L12 3Z"/><path d="M9.5 12.2l1.8 1.8 3.4-4"/></svg></span>
+          <span class="dock-label">加固</span>
+        </a>
+        <a href="/terminal" class="dock-item {{if eq .Active "terminal"}}active{{end}}" title="命令终端">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M7.5 9.5l3 2.5-3 2.5M13 15h4"/></svg></span>
+          <span class="dock-label">终端</span>
+        </a>
+        <a href="/audit" class="dock-item {{if eq .Active "audit"}}active{{end}}" title="审计日志">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M8 8.5h8M8 12.5h8M8 16.5h5"/></svg></span>
+          <span class="dock-label">审计</span>
+        </a>
+      </div>
+      <div class="dock-group">
+        <span class="dock-group-label">防火墙</span>
+        <a href="/firewall" class="dock-item {{if eq .Active "firewall"}}active{{end}}" title="防火墙">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 8.5h17M3.5 15.5h17M8.5 3.5v17M15.5 3.5v17"/><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/></svg></span>
+          <span class="dock-label">防火墙</span>
+        </a>
+        <a href="/fail2ban" class="dock-item {{if eq .Active "fail2ban"}}active{{end}}" title="Fail2ban 封禁">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M6.4 6.4l11.2 11.2"/></svg></span>
+          <span class="dock-label">封禁</span>
+        </a>
+      </div>
+      <div class="dock-group">
+        <span class="dock-group-label">文件</span>
+        <a href="/sftp" class="dock-item {{if eq .Active "sftp"}}active{{end}}" title="SFTP 文件管理">
+          <span class="dock-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10.5Z"/></svg></span>
+          <span class="dock-label">文件</span>
+        </a>
+      </div>
     </nav>
-    {{end}}
     <div class="dock-foot">
       <span class="dock-led {{if .ConnLabel}}on{{else}}off{{end}}" title="{{if .ConnLabel}}已连接{{else}}未连接{{end}}"></span>
       <span class="dock-ver">v{{.Version}}</span>

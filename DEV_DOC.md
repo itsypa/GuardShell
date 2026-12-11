@@ -11,9 +11,11 @@ GuardShell 是运行在**本机（Windows / macOS / Linux 桌面）**的 SSH 安
 ## 2. 运行与构建
 
 ```bash
-# 直接运行（自动打开浏览器）
+# 直接运行（Windows 默认打开内置桌面窗口；其他平台回退默认浏览器）
 go run .
 go run . -addr 127.0.0.1:8899
+go run . -desktop=false        # 不打开桌面窗口，改用默认浏览器
+go run . -no-browser           # 仅启动本地服务（自测/调试用）
 
 # 构建（版本号通过 ldflags 注入）
 go build -ldflags "-X main.version=1.0.0" -o guardshell.exe .
@@ -28,7 +30,8 @@ go build -ldflags "-X main.version=1.0.0" -o guardshell.exe .
 | `-profiles` / `-audit` | 用户配置目录 | 连接配置 / 审计日志 |
 | `-timeout` | `30s` | 单条远端命令超时 |
 | `-idle-timeout` | `12h` | 缓存 SSH 连接的空闲回收时间 |
-| `-no-browser` | `false` | 不自动打开浏览器 |
+| `-desktop` | `true` | Windows 使用内置 WebView2 桌面窗口；其他平台回退默认浏览器 |
+| `-no-browser` | `false` | 仅启动本地服务，不打开桌面窗口或浏览器 |
 | `-allow-remote` | `false` | 允许监听非回环地址（默认拒绝） |
 | `-version` | — | 打印版本后退出 |
 
@@ -112,7 +115,8 @@ ui/
 - 模板全部 `html/template` 自动转义；`static` 通过 `embed.FS` 打包进单文件程序。
 - `GET /{$}` 精确匹配根路径，未知路径返回 404；`/favicon.ico` 返回 204。
 - 界面采用桌面式布局（参考 GMSSH 的交互形态，未复用其代码/资源）：左侧 Dock 图标导航、窗口式卡片、顶部时钟、连接状态胶囊；未连接时显示单窗口连接页。窄屏下 Dock 转为横向图标条。
-- 导航含“服务器 / SSH 安全 / fail2ban / 防火墙 / 终端 / 文件 / 审计 / 连接配置”，当前页 Dock 高亮，未连接时全部入口指回连接页。
+- 左侧 Dock 按功能分组：**主机**（总览）、**SSH**（加固 / 终端 / 审计）、**防火墙**（防火墙 / 封禁）、**文件**（SFTP 文件管理）；当前页高亮，未连接时入口指回连接页并提示“尚未连接服务器”。
+- 桌面窗口与浏览器共用同一套页面；窗口最小化/关闭即退出程序，`Ctrl+C` 也会关闭窗口后干净退出。
 
 ### 4.7 文件管理（SFTP）
 
@@ -122,6 +126,13 @@ ui/
 - 在线编辑：仅允许 ≤256 KiB 且不含 NUL 的文本；写临时文件后原子替换并保留权限；下载为流式响应并带 `Content-Disposition`。
 - 删除目录必须显式勾选“递归删除”，且拒绝删除 `/`；符号链接按链接本身处理（`Lstat`），不会递归进入。
 - 所有写操作均校验 CSRF、写入审计（`sftp.upload/download/rename/delete/mkdir/save`），并带 `data-confirm` 二次确认。
+
+### 4.8 桌面模式（WebView2）
+
+- 默认以原生窗口运行：`desktop_windows.go` 用 `github.com/jchv/go-webview2` 创建 WebView2 窗口，加载本地 `http://127.0.0.1:<port>/`；非 Windows 构建使用 `desktop_other.go` 回退默认浏览器。
+- WebView2/COM 的窗口与消息循环必须固定在同一个 OS 线程：`newDesktopWindow` 内 `runtime.LockOSThread()`，`Run()` 在主 goroutine 同步执行；退出信号只调用线程安全的 `Terminate()`，窗口关闭后再 `Shutdown` HTTP 服务。
+- WebView2 用户数据目录为 `%AppData%\guardshell\webview2`；启动前用 `waitHTTPReady` 轮询 `/favicon.ico`，避免窗口先于 HTTP 服务加载出现连接错误。
+- 创建窗口失败（未安装 WebView2 运行时、多实例占用同一数据目录等）时记录警告并回退默认浏览器，不影响服务本身。
 
 ## 5. 测试与验证
 
@@ -168,14 +179,16 @@ go test ./...
 
 ## 6. 已知限制与后续工作
 
-1. **SFTP 无进度与断点续传**：上传/下载为整文件流式传输；上传上限 100 MiB、在线编辑上限 256 KiB、预览上限 64 KiB（超过 2 MiB 不读取）。未实现 chmod/chown、符号链接跟随、目录打包下载与传输进度条；大文件建议用独立 SFTP 客户端。
-2. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
-3. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
-4. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
-5. 多用户/多会话并发操作同一台服务器时，配置备份与回滚按单次操作隔离，未做跨会话锁；生产使用建议同一时间只开一个面板会话。
+1. **桌面窗口依赖 WebView2 运行时**：Windows 10/11 通常自带；精简系统需安装 Microsoft Edge WebView2 Runtime。未安装时会自动回退默认浏览器。同一用户同时只应运行一个实例（WebView2 用户数据目录独占）。
+2. **SFTP 无进度与断点续传**：上传/下载为整文件流式传输；上传上限 100 MiB、在线编辑上限 256 KiB、预览上限 64 KiB（超过 2 MiB 不读取）。未实现 chmod/chown、符号链接跟随、目录打包下载与传输进度条；大文件建议用独立 SFTP 客户端。
+3. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
+4. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
+5. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
+6. 多用户/多会话并发操作同一台服务器时，配置备份与回滚按单次操作隔离，未做跨会话锁；生产使用建议同一时间只开一个面板会话。
 
 ## 7. 变更记录
 
 - 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。
 - 2026-12-11：桌面化 UI 与文件管理增强（参考 GMSSH 交互形态）：左侧 Dock/窗口式布局/顶部时钟；SFTP 上传、下载、重命名、删除、新建目录、在线编辑（`internal/filemgr/ops.go`、`ui/handlers_sftp.go`），带大小限制、原子替换、路径穿越防护、CSRF 与审计；补单元测试并在 WSL 真实 SSH 环境走通全链路。
 - 2026-12-11：WSL2 + Ubuntu 24.04 真实环境实测；补齐 SFTP 目录导航与预览；修复 `ssh.socket` 激活模式端口切换（socket 覆盖目录、停止服务后 `/run/sshd` 缺失导致 `sshd -t` 失败）与重启逻辑，22↔2222 往返验证通过。
+- 2026-12-11：按需求改为桌面应用（WebView2 原生窗口，默认 `-desktop`），左侧 Dock 按「主机 / SSH / 防火墙 / 文件」分组；修复 WebView2 UI 线程导致窗口无响应的问题（主 goroutine + `LockOSThread`），并做窗口内点击导航验证。
