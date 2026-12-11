@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GuardShell · SSH 安全面板</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="auth" class="auth hidden">
+  <div class="auth-card">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2 4 5.5v6.2c0 5 3.4 9.1 8 10.3 4.6-1.2 8-5.3 8-10.3V5.5L12 2Zm0 3.1 5 2.2v4.4c0 3.6-2.2 6.7-5 7.8-2.8-1.1-5-4.2-5-7.8V7.3l5-2.2Zm-1 9.6 4.3-4.3-1.4-1.4L11 12l-1.6-1.6-1.4 1.4L11 14.7Z"/></svg>
+      </div>
+      <div>
+        <h1>GuardShell</h1>
+        <p class="muted">SSH 安全面板 · 远程连接加固与审计</p>
+      </div>
+    </div>
+
+    <div id="auth-notice" class="notice-area"></div>
+
+    <form id="connect-form" class="stack" autocomplete="off">
+      <div class="form-grid two">
+        <label class="field">
+          <span>机器名称</span>
+          <input name="name" maxlength="30" placeholder="例如：生产环境">
+        </label>
+        <label class="field">
+          <span>分组（可选）</span>
+          <input name="group" maxlength="30" placeholder="例如：默认分组">
+        </label>
+      </div>
+      <div class="form-grid two">
+        <label class="field">
+          <span>Host 地址</span>
+          <input name="host" placeholder="192.0.2.10 或 example.com" required>
+        </label>
+        <label class="field">
+          <span>端口</span>
+          <input name="port" type="number" value="22" min="1" max="65535">
+        </label>
+      </div>
+      <div class="form-grid two">
+        <label class="field">
+          <span>用户名</span>
+          <input name="user" id="connect-user" placeholder="root" required>
+        </label>
+        <label class="field">
+          <span>已保存配置</span>
+          <select id="profile-select"><option value="">— 选择配置 —</option></select>
+        </label>
+      </div>
+
+      <div class="field">
+        <span>验证方式</span>
+        <div class="seg" id="auth-method" role="tablist">
+          <button type="button" class="active" data-method="password">密码</button>
+          <button type="button" data-method="key">密钥</button>
+        </div>
+      </div>
+
+      <div id="auth-password">
+        <label class="field">
+          <span>密码</span>
+          <input name="password" type="password" placeholder="不保存到磁盘，仅本次连接使用">
+        </label>
+      </div>
+
+      <div id="auth-key" class="hidden">
+        <div class="form-grid two">
+          <label class="field">
+            <span>密钥文件</span>
+            <input name="keyPath" placeholder="C:\Users\you\.ssh\id_ed25519">
+          </label>
+          <label class="field">
+            <span>密钥密码（可选）</span>
+            <input name="passphrase" type="password" placeholder="仅本次连接使用">
+          </label>
+        </div>
+      </div>
+
+      <label class="field">
+        <span>备注（可选）</span>
+        <input name="remark" maxlength="60" placeholder="例如：上海机房，仅允许密钥登录">
+      </label>
+
+      <label class="check">
+        <input type="checkbox" name="trust"> 首次连接时信任未知主机密钥（TOFU）
+      </label>
+      <div class="row end">
+        <button type="button" class="btn ghost" id="save-profile">保存为配置</button>
+        <button type="submit" class="btn primary" id="connect-btn">连接服务器</button>
+      </div>
+    </form>
+
+    <div id="trust-panel" class="trust hidden">
+      <div class="trust-box">
+        <p class="warn-text">该主机不在 known_hosts 中，请核对指纹：</p>
+        <div class="mono" id="trust-fp"></div>
+        <div class="row end">
+          <button class="btn ghost" id="trust-cancel">取消</button>
+          <button class="btn primary" id="trust-confirm">信任并连接</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="auth-foot">
+      <span id="auth-version" class="muted"></span>
+      <span class="muted">仅监听本机 · 会话 Cookie 保护</span>
+    </div>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand small">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M12 2 4 5.5v6.2c0 5 3.4 9.1 8 10.3 4.6-1.2 8-5.3 8-10.3V5.5L12 2Zm0 3.1 5 2.2v4.4c0 3.6-2.2 6.7-5 7.8-2.8-1.1-5-4.2-5-7.8V7.3l5-2.2Zm-1 9.6 4.3-4.3-1.4-1.4L11 12l-1.6-1.6-1.4 1.4L11 14.7Z"/></svg>
+      </div>
+      <div><h1>GuardShell</h1><p class="muted tiny">SSH 安全面板</p></div>
+    </div>
+
+    <div class="conn-card">
+      <span class="dot" id="conn-dot"></span>
+      <div class="conn-meta">
+        <div id="conn-label" class="conn-label">未连接</div>
+        <div id="conn-target" class="muted tiny"></div>
+      </div>
+      <button id="disconnect" class="btn tiny danger-ghost" title="断开连接">断开</button>
+    </div>
+
+    <nav id="nav" class="nav">
+      <div class="nav-group">
+        <div class="nav-label">主机</div>
+        <a href="#/dashboard" data-route="dashboard"><span class="ni">▦</span>总览</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">SSH</div>
+        <a href="#/ssh" data-route="ssh"><span class="ni">⌘</span>SSH 管理</a>
+        <a href="#/users" data-route="users"><span class="ni">◉</span>用户管理</a>
+        <a href="#/terminal" data-route="terminal"><span class="ni">›_</span>命令终端</a>
+        <a href="#/audit" data-route="audit"><span class="ni">☰</span>审计日志</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">防火墙</div>
+        <a href="#/fail2ban" data-route="fail2ban"><span class="ni">⚑</span>Fail2ban</a>
+        <a href="#/firewall" data-route="firewall"><span class="ni">▤</span>防火墙</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-label">文件</div>
+        <a href="#/sftp" data-route="sftp"><span class="ni">▣</span>文件管理</a>
+      </div>
+      <div class="nav-group nav-group-tail">
+        <div class="nav-label">系统</div>
+        <a href="#/settings" data-route="settings"><span class="ni">⚙</span>软件设置</a>
+      </div>
+    </nav>
+
+    <div class="sidebar-foot">
+      <span class="muted tiny" id="side-version"></span>
+      <span class="muted tiny">本地安全控制台</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h2 id="page-title">总览</h2>
+        <p id="page-sub" class="muted tiny"></p>
+      </div>
+      <div class="row" id="top-actions"></div>
+    </header>
+    <section id="view" class="view"></section>
+  </main>
+</div>
+
+<div id="toasts" class="toasts"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

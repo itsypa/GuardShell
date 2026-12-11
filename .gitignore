@@ -1,10 +1,10 @@
-# 构建产物
-/guardshell.exe
+# Rust 构建产物
+/target/
+/.tmp/
+
+# 本地发布与运行产物
 /dist/
 *.exe
-
-# 本地测试与运行产物
-/.gstest/
 *.log
 *.tmp
 
@@ -13,7 +13,3 @@
 Thumbs.db
 .idea/
 .vscode/
-
-
-# Go 构建的旧二进制备份
-*.exe~

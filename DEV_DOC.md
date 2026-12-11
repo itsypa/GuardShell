@@ -1,215 +1,188 @@
 # GuardShell 开发说明（DEV_DOC）
 
-本文档记录 GuardShell 的实现结构、关键设计决策、验证方式与已知限制，面向后续维护者。
+本文档记录 Rust 版本的实现结构、关键设计决策、与 Go 版本的对照、验证方式与已知限制，面向后续维护者。
 
 ## 1. 项目定位
 
 GuardShell 是运行在**本机（Windows / macOS / Linux 桌面）**的 SSH 安全运维面板：
-本机浏览器提供界面，所有安全操作通过 SSH 在**目标 Linux 服务器**上执行。
+本机提供 Web 界面（桌面版用 WebView 承载），所有安全操作通过 SSH 在**目标 Linux 服务器**上执行。
 目标机不需要安装 Agent，也不额外开放端口。
+
+Go 实现已从工作区移除（保留在 Git 历史中），`src/` 与 `webui/` 是当前唯一实现；下文的 Go 路径仅作历史对照。
 
 ## 2. 运行与构建
 
 ```bash
-# 直接运行（默认打开自绘桌面窗口）
-go run .
-go run . -addr 127.0.0.1:8899
-go run . -desktop=false        # 不打开桌面窗口，改用浏览器访问 Web 界面
-go run . -no-browser           # 仅启动本地服务（自测/调试用）
-
-# 构建（版本号通过 ldflags 注入；-H=windowsgui 让桌面版不显示控制台窗口）
-go build -ldflags "-X main.version=1.0.0 -H=windowsgui" -o guardshell.exe .
+cargo run                          # 桌面窗口（Windows 使用 WebView2）
+cargo run -- --desktop false       # 改用默认浏览器
+cargo run -- --no-browser          # 仅本地服务
+cargo build --release              # target/release/guardshell[.exe]；Windows release 使用 GUI 子系统，不弹控制台
+cargo test                         # 单元测试
+cargo clippy --all-targets
 ```
 
-> 桌面窗口基于 Fyne 自绘，需要 CGO 与 gcc（Windows 建议 MinGW-w64，本机为
-> `C:\Users\itsypa\tools\mingw64\bin`）；首次构建会编译 OpenGL 相关依赖，耗时较长。
-> 纯 Web 模式可不依赖 gcc 构建（不含桌面包，请只构建主包）：`CGO_ENABLED=0 go build -o guardshell-web.exe .`。
-
-命令行参数：
+命令行参数（clap）：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-addr` | `127.0.0.1:8787` | 监听地址，默认仅本机 |
-| `-known-hosts` | 用户配置目录 `guardshell/known_hosts` | 主机指纹文件 |
-| `-profiles` / `-audit` | 用户配置目录 | 连接配置 / 审计日志 |
-| `-timeout` | `30s` | 单条远端命令超时 |
-| `-idle-timeout` | `12h` | 缓存 SSH 连接的空闲回收时间 |
-| `-desktop` | `true` | 打开自绘桌面窗口（Fyne）；`-desktop=false` 时用浏览器访问 Web 界面 |
-| `-no-browser` | `false` | 仅启动本地服务，不打开桌面窗口或浏览器 |
-| `-allow-remote` | `false` | 允许监听非回环地址（默认拒绝） |
-| `-version` | — | 打印版本后退出 |
+| `--addr` | `127.0.0.1:8787` | 监听地址，默认仅回环 |
+| `--known-hosts` | `~/.ssh/known_hosts` | 主机指纹文件 |
+| `--profiles` / `--audit` | 用户配置目录 | 连接配置 / 审计日志 |
+| `--timeout` | `30` | 单条远端命令超时（秒） |
+| `--idle-timeout` | `43200` | 空闲 SSH 连接回收（秒） |
+| `--desktop` | `true` | 桌面窗口开关 |
+| `--no-browser` | `false` | 不打开桌面窗口/浏览器 |
+| `--allow-remote` | `false` | 允许非回环监听 |
+| `--ui-dir` | 内嵌资源 | 开发时从目录加载前端 |
 
-## 3. 目录结构与职责
+进程启动后会启动一个 60 秒周期的回收任务，关闭空闲超过 `idle-timeout` 的 SSH 连接。
+桌面模式下 HTTP 服务运行在独立线程，窗口关闭即进程退出。
 
-```
-main.go                     入口：参数解析、监听、优雅退出、打开浏览器
-internal/sshconn/
-  client.go                 Config 校验/归一化、goph 客户端构造
-  manager.go                连接缓存、复用、空闲回收、并发互斥
-  knownhosts.go             TOFU 主机密钥校验、指纹展示、known_hosts 读写
-  executor.go               单连接命令执行（超时、输出合并）
-  sftp.go                   SFTP 目录列表、文本预览、二进制识别
-internal/security/
-  runner.go                 Runner 接口与结果结构（统一 sudo 执行入口）
-  sshd.go                   sshd 状态探测、配置改写、端口变更（含回滚）
-  fail2ban.go               fail2ban 状态、封禁/解封、白名单、参数（改后验证）
-  firewall.go               firewalld → ufw → iptables 适配、封禁/放行
-  info.go                   主机信息汇总
-  validate.go               端口 / IP / 网段 / jail / 参数白名单校验
-internal/filemgr/
-  filemgr.go                远程目录列表、符号链接识别、文本/二进制预览（只读）
-  ops.go                    上传、下载、重命名、删除、新建目录、在线保存（原子替换）
-ui/
-  server.go                 HTTP 路由、会话、CSRF、Host 校验、安全响应头、审计
-  handlers.go               连接、总览、SSH、fail2ban、防火墙页面
-  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单、终端执行、审计
-  handlers_sftp.go          SFTP 页面、预览、上传/下载/重命名/删除/新建目录/在线编辑
-  store.go                  profiles.json（不保存密码）与 audit.log
-  template_funcs.go         模板辅助函数
-  templates/*.html          base + 8 个页面模板
-  static/style.css, app.js  桌面式样式、时钟与前端交互（确认对话框、防重复提交）
-internal/nativeui/          自绘桌面端（Fyne 2.6，独立于 Web 界面）
-  app.go                    应用外壳：顶栏、分组导航、时钟、页面切换、通用对话框
-  theme.go                  暗色主题、中文字体（simhei.ttf）、控件尺寸
-  state.go                  连接管理器、profiles.json、audit.log、humanSize
-  state_test.go             配置存储 / 审计日志 / 大小格式化的单元测试
-  page_connect.go           连接页（TOFU 指纹确认、配置保存/载入）
-  page_dashboard.go         总览（主机/SSH/防火墙/Fail2ban 四卡片）
-  page_ssh.go               加固（端口修改、密码/公钥登录、重启）
-  page_fail2ban.go          封禁（jail 状态、封禁/解封、白名单）
-  page_firewall.go          防火墙（规则、封禁/放行、放行端口）
-  page_audit.go             审计（最近 200 条）
-  page_terminal.go          终端（单条命令执行器）
-  page_files.go             SFTP 文件管理（导航/上传/下载/重命名/删除/新建/编辑）
-  widgets.go                卡片、标签、横幅、结果步骤等自绘通用部件
-```
+## 3. 模块结构（与 Go 对照）
 
-## 4. 关键设计决策
+| Rust | Go | 职责 |
+| --- | --- | --- |
+| `src/ssh/config.rs` | `internal/sshconn`（部分） | 连接配置、校验、指纹键（含口令哈希）、`~` 展开 |
+| `src/ssh/known_hosts.rs` | `internal/sshconn/known_hosts.go` | 明文 known_hosts 解析/匹配/追加，SHA256 指纹，`@revoked` |
+| `src/ssh/client.rs` | `internal/sshconn/client.go` | russh 握手、TOFU 校验、私钥/密码认证、会话建立 |
+| `src/ssh/exec.rs` | `internal/sshconn/exec.go` | 单条命令执行、超时、stdout/stderr 合并、截断 |
+| `src/ssh/manager.rs` | `internal/sshconn/manager.go` | 连接缓存、按指纹复用、空闲回收、断开 |
+| `src/security/runner.rs` | `internal/security/runner.go` | Runner 抽象、SSH 执行实现、`sudo -n` 规则、`sh -c` 包装 |
+| `src/security/validate.rs` | `internal/security/validate.go` | 主机/IP/端口/jail/参数的严格校验 |
+| `src/security/sshd.rs` | `internal/security/sshd.go` | 端口、认证方式、sshd -T、重启、备份/回滚 |
+| `src/security/fail2ban.rs` | `internal/security/fail2ban.go` | 状态、封禁/解封、参数、白名单、INI 合并 |
+| `src/security/firewall.rs` | `internal/security/firewall.go` | firewalld/ufw/iptables 检测与规则管理 |
+| `src/security/info.rs` | `internal/security/info.go` | 主机信息、sudo 探测、SSH 环境 |
+| `src/security/metrics.rs` | 新增 | CPU/内存/存储/负载/运行时间采样 |
+| `src/security/users.rs` | 新增 | 用户/用户组枚举、创建、改密、登录开关、编辑、删除 |
+| `src/security/logins.rs` | 新增 | sshd 成功/失败登录日志（journalctl/auth.log） |
+| `src/filemgr/mod.rs` | `internal/filemgr` | SFTP 列表/读写/上传下载/重命名/删除/路径清洗 |
+| `src/store/mod.rs` | `internal/store` | 配置持久化（0600 原子写）、审计 JSONL |
+| `src/store/settings.rs` | 新增 | 软件设置（主题/密度/默认页/指标间隔/系统账号显示）持久化与校验 |
+| `src/server/mod.rs` | `internal/server` | Axum 路由、会话/CSRF/Host 校验、安全头、静态资源 |
+| `src/ui/mod.rs` | `desktop_*.go` | wry + tao 桌面窗口 |
+| `src/webui/mod.rs` | `ui/embed.go` | `include_dir!` 内嵌 `webui/` |
+| `webui/` | `ui/` 静态资源 | 无框架 HTML/CSS/JS 前端 |
 
-### 4.1 安全边界
+## 4. HTTP 层与安全模型
 
-- **只监听回环地址**：`-addr` 非回环且未指定 `-allow-remote` 时直接拒绝启动。
-- **会话 Cookie**：`HttpOnly`、`SameSite=Lax`、内存态会话、30 分钟 TTL。
-- **CSRF**：所有 POST 表单携带会话级 token，`subtle.ConstantTimeCompare` 比较；失败只回闪提示、不执行动作。
-- **Host 校验**：拒绝非 `localhost` / `127.0.0.1` / `[::1]` 的 Host 头（防 DNS 重绑定）。
-- **输入白名单**：端口、IP/CIDR、jail 名、fail2ban 参数名与取值全部在进入 shell 前校验；命令拼接使用 `sh -c '...'` 单引号包裹 + 单引号转义。
-- **sudo -n**：从不交互式提权；无免密 sudo 时给出明确提示（`SudoReason`）。
-- **不落盘/不记录敏感信息**：密码与私钥口令只存在内存；`profiles.json` 只存 host/port/user/keyPath；审计日志只记动作、目标、结果。
-- **写文件不 echo 密码**：远端配置写入使用 base64 + `tee`，避免密码/内容出现在进程参数与 shell 历史。
+- 路由全部集中在 `src/server/mod.rs`（`/api/bootstrap`、`/api/connect`、`/api/connect/trust`、`/api/disconnect`、profiles、settings、settings/reset、dashboard、metrics、ssh、ssh/logins、users、users/{add,password,login,update,delete,group}、fail2ban、firewall、terminal、sftp、audit）。
+- `bootstrap` 同时返回 `settings` 与 `paths`（profiles/audit/settings/knownHosts），连接页之前即可应用主题、密度与默认页面。
+- 中间件顺序：Host 校验 → 安全响应头 → 会话 Cookie → 请求体上限。
+- 会话：内存 `SessionStore`，随机 32 字节 sid 与 CSRF token，空闲 TTL 默认 12 小时；Cookie `HttpOnly; SameSite=Strict; Path=/`，HTTPS 场景可加 `Secure`。
+- 所有非 GET 请求校验 `X-CSRF-Token`，失败返回 400 `CSRF 校验失败，请刷新页面后重试`。
+- CSP：`default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`。
+  样式允许内联是因为前端大量使用 `element.style` 做布局与进度显示；脚本仍只允许同源文件。
+- `Host` 头只接受回环地址/本机名（`--allow-remote` 时放宽），防 DNS rebinding。
+- 请求体上限 110 MiB（覆盖 100 MiB 上传 + multipart 开销）；所有响应带 `Cache-Control: no-store`。
+- 连接/操作类接口使用 `tokio::time::timeout(operation_timeout)` 包裹远端操作。
+- 传输层只监听回环；绑定非回环地址时必须显式 `--allow-remote`。
 
-### 4.2 SSH 连接与主机指纹（TOFU）
+## 5. SSH 层
 
-- 首次连接返回 `UnknownHostKeyError`，UI 展示 `SHA256` 指纹与密钥类型，用户确认后以 `TrustNewHostKey=true` 重试，指纹写入独立的 `known_hosts`（不与系统 `~/.ssh/known_hosts` 混用）。
-- 已保存指纹与远端不一致时返回 `HostKeyMismatchError` 并**拒绝连接**，不做自动覆盖。
-- 连接按 `host+port+user+keypath+密码摘要+known_hosts` 缓存；空闲超时由后台协程回收。
-- 注意：`Manager.Connect` 必须**先套用 `ManagerOptions.KnownHostsPath` 再归一化**，否则 `Config.Normalized()` 会先填默认路径，导致注入的 known_hosts 失效（已由测试覆盖）。
+- `russh 0.66`（ring 后端，关闭默认 features），支持 rsa/ecdsa/ed25519、密码与加密私钥；`russh-sftp 4` 提供 SFTP。
+- `ConnectConfig` 字段与 Go 版一致：host/port/user/password/keyPath/passphrase/trustNewHostKey；`fingerprint()` 用 host+port+user+keyPath+口令 SHA256 生成缓存键（不含口令明文）。
+- 握手 handler 校验服务器主机密钥：
+  - known_hosts 命中 → 必须完全一致，否则 `host_key_changed`；
+  - 未命中且未勾选信任 → `unknown_host_key`，前端展示指纹并等待 `/api/connect/trust`；
+  - 未命中且勾选信任 → 握手后写 known_hosts（认证失败也保留，符合 OpenSSH 习惯）。
+- 主机匹配：逗号分隔模式、`*`/`?` glob、`!` 否定、`@revoked`；`[host]:port` 按主机部分匹配；`|1|` 哈希主机行跳过（无 HMAC key 无法匹配）。
+- 认证顺序：私钥优先，失败后尝试密码（与 Go 版一致）；RSA 自动协商 `rsa-sha2-*`。
+- 执行：`exec` 单命令（可向 stdin 写入，用于 `chpasswd`）、合并 stderr、2 秒轮询、超时杀进程、输出上限 128 KiB。
+- 连接缓存：按指纹复用；`reap_idle` 每 60 秒回收；断开会发送 `disconnect` 并从缓存移除。
 
-### 4.3 sshd 配置修改
+## 6. 安全操作层
 
-- `sshd` 对多数指令采用**首次出现生效**；改写时只改 Match 之前的首个全局指令，重复项注释为 `# GuardShell: 已注释重复的 ...`。
-- 修改前在原目录备份为 `sshd_config.guardshell-<时间戳>.bak`，`sshd -t` 失败自动恢复；恢复默认配置使用最早一份备份。
-- 改后执行 `sshd -T` 复核生效值；与期望不符则回滚并报错。
-- 兼容 `ssh.service` 与 systemd 套接字激活（Ubuntu 24.04 默认使用 `ssh.socket`）。socket 模式下改端口会写 `/etc/systemd/system/ssh.socket.d/guardshell.conf`（`ListenStream=` 重置后追加新端口），先 `systemctl stop ssh.service` 再 `systemctl restart ssh.socket`，由下一次连接重新激活 sshd；`sshd -t` 前会确保 `/run/sshd` 存在（服务停止后该目录会被清理）。已有会话因 `KillMode=process` 通常保持，但新连接必须使用新端口。
-- 端口变更顺序：与当前端口相同则幂等返回；若新端口已被 `ss/netstat` 检测到监听则拒绝 → 防火墙自动放行新端口（firewalld/ufw/iptables，尽力而为；失败给出醒目警告）→ 写配置 → `sshd -t` → 重启/`daemon-reload`（socket 模式见上）→ 以 `ss` 校验新端口监听；**失败自动回滚配置、socket 覆盖与防火墙规则**。关闭密码登录时提示保留当前会话并用密钥新开会话验证。
+- `Runner` 抽象：生产实现走 SSH，测试用队列式 `FakeRunner` 录制命令并返回桩结果；所有模块只依赖 trait，便于单测。
+- `sudo -n` 规则与 Go 版一致：只对需要的命令加 sudo（如 systemctl、写 `/etc/ssh`、fail2ban-client、firewall-cmd、ufw、iptables、读取 `/etc/shadow` 等），且统一 `sh -c` 包装；`sudo -n` 失败时返回 `需要目标用户具备免密 sudo（NOPASSWD）` 类错误。
+- sshd：
+  - 读取 `/etc/ssh/sshd_config` 与 `sshd_config.d/*.conf`、`Include`；
+  - `sshd -T` 成功时使用生效值，失败则回退配置解析并给出 warning（与 Go 文案一致）；
+  - 修改端口：写主配置 `Port`、写 drop-in、`sshd -t` 校验、`systemctl daemon-reload`、按 socket 激活/普通服务重启，失败按反向顺序回滚；
+  - 备份：写前把原文件复制为 `sshd_config.guardshell.<timestamp>.bak`，保留最近 20 份；
+  - 关闭密码/公钥登录前做防锁死检查（另一种认证是否可用、`authorized_keys` 是否存在），`force` 可跳过。
+- fail2ban：
+  - 状态：`fail2ban-client status`、逐 jail `status <jail>`、`version`；
+  - 封禁/解封：`fail2ban-client set <jail> banip/unbanip`，`unban-all` 遍历 jail；
+  - 参数：`set <jail> <param> <value>`，参数白名单；
+  - 白名单：写 `jail.local` 的 `ignoreip`，INI 合并保留注释/顺序，缺失键按排序插入；reload 失败恢复备份；
+  - Docker 环境提示 `DOCKER_JAILS_HINT`。
+- firewall：
+  - 检测顺序 firewalld → ufw → iptables；
+  - firewalld rich rule + `--permanent` + reload；ufw 编号规则插入/删除；iptables `-w 5 -I INPUT 1` + comment，幂等用 `-C`；
+  - 规则列表解析 ufw 编号输出（手写字节扫描复刻 Go 正则）、firewalld rich rule、iptables `-S`；
+  - 开放端口对三种后端分别处理，改后 reload/持久化。
+- info：`uname`、`/etc/os-release`、`hostname`、`uptime`、`id`、`sudo -n true`、`SSH_CONNECTION`、`sshd -V`，字段与 Go 版一致。
+- metrics：一条 `sh -c` 脚本读取两次 `/proc/stat`（间隔 0.3s）、`nproc`、`/proc/meminfo`、`/proc/loadavg`、`/proc/uptime`、`df -Pk /`；CPU 用 total/idle 差分（含 iowait），内存按 MemAvailable 口径，存储取根分区。
+- users：`getent passwd` + `getent group` 合并主组名；`useradd -m -s -c -g` 创建、`chpasswd` 写密码（stdin）、`usermod -s /usr/sbin/nologin` 禁止登录、`userdel -r` 删除（系统用户需 `force`）；用户名/密码/组名严格校验，root 与系统用户禁止删除/禁登。
+- logins：优先 `sudo -n journalctl -u ssh -u sshd`，失败回退用户 journalctl 与 `sudo tail /var/log/auth.log`；解析 `Accepted/Failed ... for USER from IP port`，倒序保留 100 条。
 
-### 4.4 fail2ban
+## 7. SFTP 文件管理
 
-- 只允许 `maxretry` / `bantime` / `findtime` 三个参数，值经正则校验（支持 `600`、`1h`、`-1`）。
-- 参数写入 `jail.local` 的对应节（`mergeINISection` 保留注释与其他节），节不存在则追加；随后 `fail2ban-client reload` 并**回读参数**验证，不符则还原。
-- 白名单按 jail 的 `ignoreip` 汇总展示；新增前若检测到 CIDR 包含 SSH 客户端所在 IP，需在表单勾选 `force` 确认。
-- 封禁/解封调用 `fail2ban-client set <jail> banip/unbanip`；对“已在封禁列表”的重复操作视为幂等成功。
+- 列表：`read_dir` + `metadata`，返回 name/path/isDir/size/mode/modTime；路径清洗拒绝对 `..` 越界与 NUL。
+- 读取/编辑：上限 256 KiB 文本，二进制检测，超限/二进制只读；保存先写临时文件再 rename。
+- 上传：multipart，单文件上限 100 MiB，覆盖需显式勾选；下载流式返回并设置 `Content-Disposition`。
+- 重命名/删除/新建目录：拒绝 `/` 与空名；删除文件/目录分别处理。
+- 所有 SFTP 操作复用缓存的 SSH 连接，按需建立 SFTP 会话。
 
-### 4.5 防火墙
+## 8. 配置与审计
 
-- 按 `firewalld → ufw → iptables` 探测，只操作单一后端；所有规则变更后 `--permanent` 或持久化提示。
-- 封禁前检查目标是否包含当前 SSH 客户端 IP，命中则要求 `force`（默认拒绝，避免自锁）。
-- 重复封禁/放行按幂等处理；未安装防火墙时返回明确的安装提示，而不是静默失败。
+- 配置目录默认 `dirs::config_dir()/guardshell`，文件 `profiles.json`；Unix 上目录 0700、文件 0600；写入走同目录临时文件 + rename。
+- 保存的配置不含密码；`fingerprint` 用于识别同一条配置（含口令哈希，避免同名不同口令互相覆盖）。
+- 审计：`audit.log` 追加 JSONL，字段 `time/target/user/action/outcome`，界面读取最近 200 条倒序展示。
+- 时间本地时区格式化，输出 `YYYY-MM-DD HH:MM:SS`。
 
-### 4.6 页面与交互
+## 9. 前端与桌面窗口
 
-- 未连接时只显示“连接页”，所有操作页 303 跳回首页；已连接时访问首页自动跳转总览；审计页为只读，可直接访问。
-- TOFU 确认按钮使用 `trust_action=confirm_trust/cancel_trust`（同时兼容旧字段名）；确认时复用服务端暂存的凭据，密码不会再次经过 HTML。
-- 所有写操作带 `data-confirm`，由 `app.js` 弹出原生 `<dialog>` 确认；服务端不依赖前端校验。
-- 模板全部 `html/template` 自动转义；`static` 通过 `embed.FS` 打包进单文件程序。
-- `GET /{$}` 精确匹配根路径，未知路径返回 404；`/favicon.ico` 返回 204。
-- 界面采用桌面式布局（参考 GMSSH 的交互形态，未复用其代码/资源）：左侧 Dock 图标导航、窗口式卡片、顶部时钟、连接状态胶囊；未连接时显示单窗口连接页。窄屏下 Dock 转为横向图标条。
-- 左侧 Dock 按功能分组：**主机**（总览）、**SSH**（加固 / 终端 / 审计）、**防火墙**（防火墙 / 封禁）、**文件**（SFTP 文件管理）；当前页高亮，未连接时入口指回连接页并提示“尚未连接服务器”。
-- 桌面窗口为 Fyne 自绘界面（`internal/nativeui`），与 Web 版共用同一后端服务；`-desktop=false` 可切回浏览器界面。关闭窗口即退出程序，`Ctrl+C` 同样干净退出。
+- `webui/index.html` 单页 + `static/app.js`（原生 JS，无构建步骤）+ `static/style.css`。
+- 深色主题参考 GMSSH（`D:\Program Files\GMSSH`）：深灰背景、紫色主色、卡片化布局、左侧固定导航。
+- 左侧导航按 Go 版 `ui/templates/base.html` 的 dock 分组：主机（总览）/ SSH（SSH 管理、用户管理、命令终端、审计日志）/ 防火墙（Fail2ban、防火墙）/ 文件（文件管理）/ 系统（软件设置）。
+- 路由：`#/dashboard|ssh|users|fail2ban|firewall|sftp|terminal|audit|settings`；连接页独立。
+- 软件设置：主题（深色/浅色/跟随系统）、密度（舒适/紧凑）、默认打开页面、指标刷新间隔（5–60 秒）、用户列表是否显示系统账号；保存到 `settings.json`，`bootstrap` 时应用。浅色主题通过 `html[data-theme="light"]` 变量覆盖实现，密度通过 `html[data-density="compact"]` 缩小卡片/表格间距。
+- 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或私钥（密钥文件 + 口令）、TOFU。
+- 总览顶部三张指标卡（CPU/内存/存储）每 8 秒刷新，页面切换时停止定时器；`navigate` 使用自增 epoch 丢弃已离开页面的延迟渲染，避免旧请求覆盖新页面。
+- 统一 `api()` 封装：自动带 CSRF、401 时提示重连、错误 toast；`withBusy` 防止重复提交；确认框/输入框用自定义 modal（不依赖 `window.confirm` 之外的原生 dialog，兼容 WebView）。
+- 桌面窗口：`tao` 创建窗口，`wry` 构建 WebView2（Windows）/WKWebView（macOS）；显式 `with_bounds` 并在 `Resized` 时 `set_bounds`，避免 WebView 与窗口尺寸不一致产生残影。
+- 关闭窗口退出进程；WebView 数据目录在 `dirs::data_dir()/guardshell/webview`。
 
-### 4.7 文件管理（SFTP）
+## 10. 与 Go 版的保真对照
 
-- 只通过已建立的 SSH 连接打开 SFTP 子系统，不额外落盘、不复用系统 sftp 客户端。
-- 路径必须为绝对路径（`CleanRemotePath`：拒绝 NUL、`path.Clean`，兼容 Windows 盘符测试环境）；新建/重命名只接受单段名称，禁止 `/`、`.`、`..`，防止路径穿越。
-- 上传：`http.MaxBytesReader` 限制请求体，服务端再以 `io.LimitReader` 硬限制 100 MiB；先写同目录临时文件、保留原权限，再原子替换（优先 `posix-rename`，Windows 服务端退化为删除后重命名）；目标存在且未勾选覆盖返回明确错误。
-- 在线编辑：仅允许 ≤256 KiB 且不含 NUL 的文本；写临时文件后原子替换并保留权限；下载为流式响应并带 `Content-Disposition`。
-- 删除目录必须显式勾选“递归删除”，且拒绝删除 `/`；符号链接按链接本身处理（`Lstat`），不会递归进入。
-- 所有写操作均校验 CSRF、写入审计（`sftp.upload/download/rename/delete/mkdir/save`），并带 `data-confirm` 二次确认。
+已逐项对齐：命令字符串、`sudo` 规则、校验规则与错误文案、sshd 回滚顺序、fail2ban INI 合并语义、防火墙三类后端行为、SFTP 限制、配置/审计文件格式、TOFU 流程、HTTP 路径与 JSON 字段（camelCase）。
 
-### 4.8 桌面模式（Fyne 自绘）
+有意偏差：
 
-- 默认以 Fyne（`fyne.io/fyne/v2` v2.6.3）自绘原生窗口运行，不依赖 WebView2/浏览器内核；界面元素全部由 Go 绘制，窗口内直接调用后端服务，不再经过 HTTP。
-- `main.go` 在 `-desktop` 时调用 `nativeui.Run`；`internal/nativeui` 负责顶栏、左侧分组导航（主机 / SSH / 防火墙 / 文件）、页面切换、对话框与主题；后端复用 `internal/sshconn`、`internal/security`、`internal/filemgr` 与 `ui.Profile`。
-- 中文字体使用系统 `C:\Windows\Fonts\simhei.ttf`（通过 `fyne.NewStaticResource` 注入主题），避免默认字体缺字；主题为暗色（背景 #0b1220、面板 #121e32、强调色 #38bdf8）。
-- 所有远端调用都在后台 goroutine 中执行（`runAsync`），完成后经 `fyne.Do` 回到 UI 线程；连接失败/校验失败用对话框提示，未连接时点击导航会提示“尚未连接服务器”并回到连接页。
-- 构建需要 CGO + gcc；`desktop_native.go`（`//go:build cgo`）负责注入窗口启动函数，`CGO_ENABLED=0` 构建时只有 Web 模式，`-desktop` 会提示改用 `-desktop=false`。窗口创建失败会记录错误并退出。
+1. UI 从 Fyne 自绘改为 WebView + HTML（按参考 GMSSH 的视觉）；交互与信息架构保持一致。
+2. SSH 库从 goph 改为 russh；算法集合由 russh features 决定（ring），不支持 Go 版的全部旧算法（如 ssh-dss）。
+3. 桌面窗口用 WebView2/WKWebView 取代 Fyne/OpenGL，不再需要 CGO 与 gcc。
+4. `FirewallKind` 使用 Rust enum，序列化为同样的字符串。
+5. 端口类型 `u16`（仍先经 `validate_port` 校验）。
+6. ufw 行解析为手写扫描器，行尾多余空白比 Go 正则略宽松。
+7. 前端资源默认 `include_dir!` 内嵌；新增 `--ui-dir` 便于开发调试（Go 版用 `go:embed`）。
+8. 新增 Go 版没有的“用户管理”（用户/组增删改、登录开关）、“SSH 登录日志”、“软件设置”，并新增总览 CPU/内存/存储指标；均为参考 GMSSH 视觉与交互的增量能力。
 
-## 5. 测试与验证
+## 11. 验证记录
 
-### 5.1 自动化测试
+- `cargo test`：59 个单元测试通过（路径清洗、大小格式化、校验、sshd 指令/备份/回滚、fail2ban INI/Jail 解析、firewall 三类后端命令与规则解析、known_hosts 匹配、store 读写与审计顺序、软件设置校验）。
+- `cargo clippy --all-targets`：0 warning。
+- Mock API 渲染：全部 8 个页面通过，0 console error。
+- 真实 E2E（WSL Ubuntu 24.04 的 sshd）：
+  - TOFU 首次连接 → 指纹确认 → 连接成功；
+  - dashboard/ssh/fail2ban/firewall 数据正确，CPU/内存/存储指标与 8 秒刷新正常；
+  - 用户管理：列表、搜索、添加用户、改密、编辑描述/组、禁用与恢复登录、删除、新建用户组全部成功；
+  - SSH 登录日志读取到成功事件并正确解析用户/IP/方式/时间；
+  - SFTP 列表、新建目录、上传、编辑保存、重命名、下载、删除全部成功；
+  - 终端执行 `id`、审计记录累计、断开连接正常；
+  - 软件设置：深色/浅色、舒适/紧凑即时生效；默认页面在下次连接时生效；隐藏系统账号后用户列表从 30 行过滤到 4 行并显示“显示 4 / 共 30”；恢复默认后回到深色/舒适/总览/8 秒；
+  - 桌面窗口启动、页面加载、窗口缩放后 WebView 正确铺满。
 
-```bash
-go test ./...
-```
+## 12. 已知限制
 
-- `internal/security`：端口/IP/CIDR/jail/参数校验、sshd 配置改写（含 Match 块保护、幂等）、fail2ban INI 合并与状态解析、IP 列表、端口提取、规则构造。
-- `internal/sshconn`：配置归一化/校验/地址、缓存 key 不含明文密码、TOFU 首次拒绝并给出指纹、确认后写入 known_hosts 并执行命令、缓存复用、主机密钥变更拒绝、错误信息不含密码。
-- `internal/filemgr`：路径校验、真实 SFTP 服务端（内存管道）上的上传/下载/重命名/在线保存/递归删除/根目录拒绝、二进制与大文件识别、覆盖上传保留权限（Windows 跳过权限断言）。
-- `ui`：profiles 落盘/覆盖/删除、审计日志顺序与时间、模板函数（时间、端口、是/否/字节）、全部页面模板渲染、以及基于内置 SSH 服务器的端到端流程（首次连接指纹确认 → 连接成功 → 各功能页渲染 → 终端执行 → 审计记录，且不泄露密码）。
-- 集成测试 `internal/sshconn/sshserver_test.go` 内置最小 SSH 服务器（ed25519 主机密钥、密码认证、exec），无需 Docker/真实服务器即可覆盖真实 goph 连接路径。
-- `internal/nativeui`：连接配置存储（保存/覆盖/删除、Windows 跳过 0600 权限断言）、审计日志（倒序/条数/空指针安全）、`humanSize` 单位换算。
-
-### 5.2 已执行的手工验证（Windows，回环）
-
-- `GET /` 200、`/static/style.css|app.js` 200、未知路径 404、`/favicon.ico` 204。
-- 无会话 POST 被 CSRF 拦截（303 + 提示，审计无记录）；带 token 的连接失败会展示错误并写入审计。
-- 未连接访问 `/dashboard`、`/ssh`、`/fail2ban`、`/firewall`、`/terminal`、`/sftp` 均 303 回首页。
-- 保存连接配置后首页正确回显；审计日志不包含密码明文。
-- `go build ./...`、`go vet ./...`、`gofmt -l` 均通过。
-- 桌面窗口（Fyne）：启动、中文显示、分组导航点击、未连接提示对话框、空表单校验、真实 SSH 的 TOFU 指纹确认对话框均已在窗口内手工验证。
-
-### 5.3 未在此环境验证的部分
-
-开发机为 Windows，主体测试通过内置 SSH 服务器完成；另在 WSL2（Ubuntu 24.04，systemd + OpenSSH 9.6 + fail2ban）中做了真实环境实测：
-
-已实测通过：
-
-- 真实 sshd 密码登录、TOFU 指纹确认、会话保持与总览信息；
-- 终端真实命令（uid、架构）、SFTP 目录导航/`/etc/os-release` 文本预览/`/bin/ls` 二进制识别；
-- SFTP 完整文件管理链路：新建目录 → 上传 → 列表回显 → 下载字节一致 → 在线保存 → 预览回显 → 重命名 → 删除文件 → 递归删除目录，磁盘侧逐项确认，审计记录完整；相对路径与非法路径被 400 拒绝；
-- fail2ban 真实 jail 状态、UI 封禁 203.0.113.9（`fail2ban-client` 确认）与解封（列表恢复为空）；
-- iptables 真实规则写入/移除、自锁保护（拒绝封禁 127.0.0.1）；
-- 无密钥时拒绝关闭密码登录且远端 sshd 保持 `passwordauthentication yes`；
-- `ssh.socket` 激活模式下 22 → 2222 → 22 端口切换，`ss` 显示监听变化且配置/覆盖文件正确回滚。
-
-仍需在真实服务器复验：
-
-- 非 root 且无 sudo、初始端口非 22、只允许密钥登录的生产环境；
-- firewalld/ufw 的封禁与放行（本次仅验证 iptables）；
-- Docker 容器内 iptables 由宿主机管理时的提示是否足够醒目；
-- 多用户并发下配置备份与回滚的互斥（当前按单次操作隔离）。
-
-## 6. 已知限制与后续工作
-
-1. **桌面窗口为 Fyne 自绘**：需要 OpenGL 可用的桌面环境与 CGO/gcc 构建；无图形环境（服务器/精简系统）请用 `-desktop=false` 的 Web 模式。界面为代码绘制，未做高 DPI 逐档适配与屏幕阅读器支持。
-2. **SFTP 无进度与断点续传**：上传/下载为整文件流式传输；上传上限 100 MiB、在线编辑上限 256 KiB、预览上限 64 KiB（超过 2 MiB 不读取）。未实现 chmod/chown、符号链接跟随、目录打包下载与传输进度条；大文件建议用独立 SFTP 客户端。
-3. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
-4. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
-5. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
-6. 多用户/多会话并发操作同一台服务器时，配置备份与回滚按单次操作隔离，未做跨会话锁；生产使用建议同一时间只开一个面板会话。
-
-## 7. 变更记录
-
-- 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。
-- 2026-12-11：桌面化 UI 与文件管理增强（参考 GMSSH 交互形态）：左侧 Dock/窗口式布局/顶部时钟；SFTP 上传、下载、重命名、删除、新建目录、在线编辑（`internal/filemgr/ops.go`、`ui/handlers_sftp.go`），带大小限制、原子替换、路径穿越防护、CSRF 与审计；补单元测试并在 WSL 真实 SSH 环境走通全链路。
-- 2026-12-11：WSL2 + Ubuntu 24.04 真实环境实测；补齐 SFTP 目录导航与预览；修复 `ssh.socket` 激活模式端口切换（socket 覆盖目录、停止服务后 `/run/sshd` 缺失导致 `sshd -t` 失败）与重启逻辑，22↔2222 往返验证通过。
-- 2026-12-11：按需求改为桌面应用，左侧 Dock 按「主机 / SSH / 防火墙 / 文件」分组；先以 WebView2 实现，随后按要求改为 **Fyne 自绘界面**（`internal/nativeui`）：九个页面、暗色主题、中文字体、TOFU 指纹确认、统一对话框与异步加载，移除 WebView2 依赖；补 nativeui 单元测试并做窗口内交互验证。
+- 目标机需要可用的 `sudo -n` 才能执行加固操作；无 sudo 时只读展示并提示。
+- 仅支持明文 known_hosts（`|1|` 哈希行无法匹配），不支持证书主机行。
+- 不处理 SSH 证书认证、FIDO/安全密钥、键盘交互认证。
+- Fail2ban 只管理 `jail.local` 中的 `ignoreip`，不解析发行版 include 链的全部语义。
+- 防火墙规则解析覆盖常见格式，复杂 nftables 直接规则未纳入。
+- 前端无框架、无打包步骤，代码量集中在 `app.js`；后续可拆分模块。
+- 未做多用户/多会话隔离：本工具假设单用户本机使用，会话共享同一进程状态。
+- 用户管理需要目标用户具备免密 sudo（创建/改密/删除/禁登）；系统用户不提供删除入口。
+- 登录日志依赖目标机 journald 或 `/var/log/auth.log` 的读取权限；无权限时界面提示为空而非报错。
