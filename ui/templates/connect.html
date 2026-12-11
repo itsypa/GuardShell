@@ -84,7 +84,7 @@
         <div class="profile-actions">
           <a class="btn btn-sm btn-ghost" href="/?profile={{.Name}}">填入</a>
           <form method="post" action="/profiles/delete" class="inline" data-confirm="确定删除配置「{{.Name}}」吗？">
-            <input type="hidden" name="csrf" value="{{.CSRF}}">
+            <input type="hidden" name="csrf" value="{{$.CSRF}}">
             <input type="hidden" name="name" value="{{.Name}}">
             <button type="submit" class="btn btn-sm btn-danger-ghost">删除</button>
           </form>

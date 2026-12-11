@@ -87,6 +87,7 @@ sudo systemctl enable --now fail2ban</pre>
 </section>
 
 {{range .Status.Jails}}
+{{$jail := .Jail}}
 <section class="card jail">
   <div class="jail-head">
     <h2>{{.Jail}}</h2>
@@ -111,7 +112,7 @@ sudo systemctl enable --now fail2ban</pre>
             <td class="right">
               <form method="post" action="/fail2ban/unban" class="inline">
                 <input type="hidden" name="csrf" value="{{$.CSRF}}">
-                <input type="hidden" name="jail" value="{{$.Jail}}">
+                <input type="hidden" name="jail" value="{{$jail}}">
                 <input type="hidden" name="ip" value="{{.}}">
                 <button type="submit" class="btn btn-sm btn-ghost">解封</button>
               </form>

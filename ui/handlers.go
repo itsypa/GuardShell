@@ -166,7 +166,17 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// TOFU 确认分支：复用暂存的连接配置，避免用户重新输入密码。
-	if r.FormValue("confirm_trust") != "" && sess.pendingConfig != nil {
+	// 模板按钮使用 trust_action=confirm_trust/cancel_trust；同时兼容旧字段名。
+	trustAction := r.FormValue("trust_action")
+	if trustAction == "" {
+		switch {
+		case r.FormValue("confirm_trust") != "":
+			trustAction = "confirm_trust"
+		case r.FormValue("cancel_trust") != "":
+			trustAction = "cancel_trust"
+		}
+	}
+	if trustAction == "confirm_trust" && sess.pendingConfig != nil {
 		cfg := *sess.pendingConfig
 		cfg.TrustNewHostKey = true
 		sess.pendingConfig = nil
@@ -175,7 +185,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		s.finishConnect(w, r, sess, cfg)
 		return
 	}
-	if r.FormValue("cancel_trust") != "" {
+	if trustAction == "cancel_trust" {
 		sess.pendingConfig = nil
 		sess.pendingFP = ""
 		sess.pendingType = ""

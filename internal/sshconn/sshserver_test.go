@@ -85,6 +85,8 @@ func serveFakeSSH(conn net.Conn, cfg *ssh.ServerConfig) {
 				case "exec":
 					_ = req.Reply(true, nil)
 					_, _ = ch.Write([]byte("fake-ok"))
+					// 留出时间让客户端读取通道数据，避免 exit-status 先到导致输出丢失。
+					time.Sleep(20 * time.Millisecond)
 					_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 					return
 				case "pty-req", "shell":
