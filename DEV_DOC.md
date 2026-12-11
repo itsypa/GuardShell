@@ -17,8 +17,8 @@ go run . -addr 127.0.0.1:8899
 go run . -desktop=false        # 不打开桌面窗口，改用默认浏览器
 go run . -no-browser           # 仅启动本地服务（自测/调试用）
 
-# 构建（版本号通过 ldflags 注入）
-go build -ldflags "-X main.version=1.0.0" -o guardshell.exe .
+# 构建（版本号通过 ldflags 注入；-H=windowsgui 让桌面版不显示控制台窗口）
+go build -ldflags "-X main.version=1.0.0 -H=windowsgui" -o guardshell.exe .
 ```
 
 命令行参数：
