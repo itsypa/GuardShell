@@ -9,6 +9,52 @@ use tao::window::WindowBuilder;
 use wry::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use wry::{Rect, WebContext, WebViewBuilder};
 
+#[cfg(windows)]
+use tao::platform::windows::WindowExtWindows;
+#[cfg(windows)]
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, IsZoomed, PostMessageW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, GWL_STYLE, HTCAPTION, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_NCLBUTTONDOWN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+};
+
+/// 处理无边框标题栏发来的窗口操作。
+#[cfg(windows)]
+fn window_action(hwnd: isize, action: &str) {
+    let hwnd = hwnd as *mut core::ffi::c_void;
+    unsafe {
+        match action {
+            "minimize" => {
+                ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            "toggle-max" => {
+                let cmd = if IsZoomed(hwnd) != 0 {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                ShowWindow(hwnd, cmd);
+            }
+            "close" => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+            "drag" => {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn window_action(_hwnd: isize, _action: &str) {}
+
 fn full_bounds(size: tao::dpi::PhysicalSize<u32>) -> Rect {
     Rect {
         position: Position::Physical(PhysicalPosition::new(0, 0)),
@@ -38,7 +84,43 @@ pub fn run_window(url: &str) -> anyhow::Result<()> {
         .with_title("GuardShell · SSH 安全面板")
         .with_inner_size(LogicalSize::new(width, height))
         .with_min_inner_size(LogicalSize::new(width.min(960.0), height.min(600.0)))
+        .with_decorations(false)
         .build(&event_loop)?;
+
+    #[cfg(windows)]
+    let hwnd = window.hwnd();
+    #[cfg(windows)]
+    unsafe {
+        // 无边框窗口默认没有可拖拽的缩放边；补回 WS_THICKFRAME 以保留系统缩放与吸附。
+        let style = GetWindowLongPtrW(hwnd as *mut core::ffi::c_void, GWL_STYLE) as u32;
+        let style = style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+        SetWindowLongPtrW(hwnd as *mut core::ffi::c_void, GWL_STYLE, style as isize);
+        SetWindowPos(
+            hwnd as *mut core::ffi::c_void,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        // 深色标题区边框（Win10 1809+ 支持）。
+        let dark: u32 = 1;
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const _ as _,
+            4,
+        );
+        // Windows 11 圆角；旧的 Windows 10 会直接忽略该属性。
+        let preference: u32 = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(
+            hwnd as *mut core::ffi::c_void,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &preference as *const _ as _,
+            4,
+        );
+    }
     if let Some(monitor) = monitor {
         let outer = window.outer_size();
         let position = monitor.position();
@@ -55,10 +137,15 @@ pub fn run_window(url: &str) -> anyhow::Result<()> {
     });
     let initial = window.inner_size();
     let mut context = WebContext::new(data_dir);
-    let webview = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(url)
         .with_bounds(full_bounds(initial))
-        .build(&window)?;
+        .with_initialization_script(
+            "window.__GUARDSHELL_DESKTOP__ = true; document.documentElement.classList.add('desktop');",
+        );
+    #[cfg(windows)]
+    let builder = builder.with_ipc_handler(move |req| window_action(hwnd, req.body().as_str()));
+    let webview = builder.build(&window)?;
 
     // webview 与 web context 必须在事件循环存活期间保持存在。
     let webview = Some(webview);

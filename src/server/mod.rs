@@ -481,6 +481,7 @@ impl Server {
             .route("/api/fail2ban/unban-all", post(fail2ban_unban_all))
             .route("/api/fail2ban/param", post(fail2ban_param))
             .route("/api/fail2ban/whitelist", post(fail2ban_whitelist))
+            .route("/api/fail2ban/install", post(fail2ban_install))
             .route("/api/firewall", get(firewall_page))
             .route("/api/firewall/block", post(firewall_block))
             .route("/api/firewall/unblock", post(firewall_unblock))
@@ -1468,6 +1469,43 @@ async fn fail2ban_page(
         "status": status,
         "error": error,
     })))
+}
+
+async fn fail2ban_install(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+) -> ApiResult {
+    require_csrf(&sess, &headers)?;
+    let conn = connection_for(&state, &sess).await?;
+    match security::fail2ban::install_fail2ban(&*conn).await {
+        Ok(res) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "fail2ban.install",
+                "fail2ban",
+                "成功",
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "result": result_json(&res),
+                "notice": notice_from_result("success", "Fail2ban 已启用", &res),
+            })))
+        }
+        Err(err) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "fail2ban.install",
+                "fail2ban",
+                &format!("失败: {err}"),
+            );
+            Err(err.into())
+        }
+    }
 }
 
 #[derive(Deserialize)]

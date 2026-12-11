@@ -53,7 +53,8 @@ impl Manager {
         cfg.validate().map_err(ConnectError::Message)?;
         let key = cfg.cache_key(&self.opts.known_hosts_path.to_string_lossy());
 
-        if let Some(existing) = self.connections.lock().await.get(&key).cloned() {
+        let existing = { self.connections.lock().await.get(&key).cloned() };
+        if let Some(existing) = existing {
             if existing.is_alive().await {
                 existing.touch();
                 return Ok(existing);

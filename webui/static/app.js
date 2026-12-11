@@ -2,6 +2,12 @@
  * 与本地 axum 服务交互；所有写操作带 X-CSRF-Token。 */
 'use strict';
 
+// WebView2 注入脚本可能受 CSP 限制；这里用运行时能力兜底识别桌面壳。
+(function markDesktop() {
+  const desktop = !!(window.__GUARDSHELL_DESKTOP__ || (window.chrome && window.chrome.webview) || window.ipc);
+  if (desktop) document.documentElement.classList.add('desktop');
+})();
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -17,11 +23,23 @@ const S = {
   pendingTrust: null,
   settings: { theme: 'dark', density: 'comfortable', defaultPage: 'dashboard', metricsInterval: 8, showSystemUsers: true },
   paths: {},
+  serverQuery: '',
+  serverGroup: '',
+  modalMode: '',
+  editingName: '',
+  pendingSave: null,
+  pendingEditOld: '',
+  tab: 'servers',
+  lastManageRoute: '',
+  connectIntent: '',
 };
 
 const DEFAULT_SETTINGS = { theme: 'dark', density: 'comfortable', defaultPage: 'dashboard', metricsInterval: 8, showSystemUsers: true };
 
 const ROUTES = {
+  servers: { title: '服务器', sub: '保存的服务器与连接入口', load: loadServers },
+  settings: { title: '设置', sub: '界面外观、默认页面与本机数据', load: loadSettings },
+  about: { title: '关于', sub: '版本、技术栈与本机数据', load: loadAbout },
   dashboard: { title: '总览', sub: '资源占用与主机安全概况', load: loadDashboard },
   ssh: { title: 'SSH 管理', sub: '端口、ROOT 登录、认证方式与登录日志', load: loadSsh },
   users: { title: '用户管理', sub: '管理系统用户、用户组与登录权限', load: loadUsers },
@@ -30,8 +48,11 @@ const ROUTES = {
   sftp: { title: '文件管理', sub: '远端文件浏览、上传下载与在线编辑', load: loadSftp },
   terminal: { title: '命令终端', sub: '以登录用户身份执行单条命令', load: loadTerminal },
   audit: { title: '审计日志', sub: '最近的连接与操作记录', load: loadAudit },
-  settings: { title: '软件设置', sub: '界面外观、默认页面与本机数据', load: loadSettings },
 };
+
+const MANAGEMENT_ROUTES = new Set([
+  'dashboard', 'ssh', 'users', 'terminal', 'audit', 'fail2ban', 'firewall', 'sftp',
+]);
 
 /* ---------------------------------------------------------------- 基础工具 */
 
@@ -187,7 +208,8 @@ async function boot() {
     const data = await api('/api/bootstrap');
     applyBootstrap(data);
   } catch (err) {
-    $('#auth').classList.remove('hidden');
+    $('#app').classList.remove('hidden');
+    openServerModal(null, 'add');
     $('#auth-notice').innerHTML = banner('bad', '无法连接本地服务', err.message);
   }
 }
@@ -206,10 +228,11 @@ function applyBootstrap(data) {
   $('#auth-version').textContent = `GuardShell ${S.version}`;
   $('#side-version').textContent = `GuardShell ${S.version}`;
   renderProfiles();
-  if (!$('#connect-user').value) $('#connect-user').value = S.defaultUser || '';
+  if (!$('#connect-user').value) $('#connect-user').value = 'root';
 
+  $('#app').classList.remove('hidden');
   if (S.connected) enterApp();
-  else showAuth();
+  else showLauncher();
 }
 
 /* ---------------------------------------------------------------- 软件设置 */
@@ -228,27 +251,25 @@ window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', ()
   if (S.settings.theme === 'system') applySettings(S.settings);
 });
 
-function showAuth() {
-  S.connected = false;
-  S.connection = null;
-  $('#app').classList.add('hidden');
-  $('#auth').classList.remove('hidden');
-  $('#trust-panel').classList.add('hidden');
-  updateConnBadge();
-  if (S.route) location.hash = '#/dashboard';
+function showLauncher() {
+  closeServerModal(true);
+  S.tab = 'servers';
+  syncShell();
+  navigate('servers', true);
 }
 
 function enterApp() {
-  $('#auth').classList.add('hidden');
+  closeServerModal(true);
   $('#app').classList.remove('hidden');
-  updateConnBadge();
+  S.tab = 'server';
+  syncShell();
   renderProfiles();
   const hash = (location.hash || '').replace(/^#\/?/, '');
-  let route = ROUTES[hash] ? hash : '';
+  let route = ROUTES[hash] && MANAGEMENT_ROUTES.has(hash) ? hash : '';
   // 未指定页面或停留在总览时，使用“默认打开页面”设置。
   if (!route || route === 'dashboard') {
     const preferred = S.settings.defaultPage;
-    route = ROUTES[preferred] ? preferred : 'dashboard';
+    route = MANAGEMENT_ROUTES.has(preferred) ? preferred : 'dashboard';
   }
   navigate(route, true);
 }
@@ -270,6 +291,22 @@ function updateConnBadge() {
   }
 }
 
+/** 同步标题栏、工作台标签与侧栏管理分组。 */
+function syncShell() {
+  const onServer = S.connected && S.tab === 'server';
+  $('#nav-manage').classList.toggle('hidden', !onServer);
+  const card = $('#conn-card');
+  if (card) card.classList.toggle('hidden', !onServer);
+  const serverTab = $('#tab-server');
+  if (serverTab) serverTab.classList.toggle('hidden', !S.connected);
+  if (serverTab) serverTab.classList.toggle('active', onServer);
+  const serversTab = $('#tab-servers');
+  if (serversTab) serversTab.classList.toggle('active', !onServer);
+  const name = $('#tab-server-name');
+  if (name) name.textContent = (S.connection && S.connection.label) || '服务器';
+  updateConnBadge();
+}
+
 function renderProfiles() {
   const select = $('#profile-select');
   if (!select) return;
@@ -283,8 +320,19 @@ function renderProfiles() {
 /* ---------------------------------------------------------------- 路由 */
 
 function navigate(route, force = false) {
-  if (!ROUTES[route]) route = 'dashboard';
+  if (!ROUTES[route]) route = S.connected ? 'dashboard' : 'servers';
+  if (MANAGEMENT_ROUTES.has(route) && !S.connected) {
+    toast('warn', '尚未连接服务器', '请先从服务器列表连接一台主机。');
+    route = 'servers';
+  }
+  const wantTab = MANAGEMENT_ROUTES.has(route) && S.connected ? 'server' : 'servers';
+  if (S.connected && S.tab !== wantTab) {
+    S.tab = wantTab;
+    syncShell();
+  }
+  if (MANAGEMENT_ROUTES.has(route)) S.lastManageRoute = route;
   if (!force && S.route === route) return;
+  if (location.hash !== `#/${route}`) history.replaceState(null, '', `#/${route}`);
   S.route = route;
   S.epoch = (S.epoch || 0) + 1;
   const epoch = S.epoch;
@@ -299,7 +347,9 @@ function navigate(route, force = false) {
     if (epoch !== S.epoch) return;
     if (err.status === 409) {
       toast('warn', '连接已断开', '请重新连接服务器。');
-      showAuth();
+      S.connected = false;
+      S.connection = null;
+      showLauncher();
       return;
     }
     $('#view').innerHTML = banner('bad', '加载失败', err.message);
@@ -307,8 +357,8 @@ function navigate(route, force = false) {
 }
 
 window.addEventListener('hashchange', () => {
-  const route = (location.hash || '#/dashboard').replace(/^#\/?/, '');
-  if (S.connected) navigate(ROUTES[route] ? route : 'dashboard');
+  const route = (location.hash || (S.connected ? '#/dashboard' : '#/servers')).replace(/^#\/?/, '');
+  navigate(ROUTES[route] ? route : (S.connected ? 'dashboard' : 'servers'));
 });
 
 /* ---------------------------------------------------------------- 登录/连接 */
@@ -328,16 +378,75 @@ $$('#auth-method button').forEach((btn) => {
   btn.addEventListener('click', () => setAuthMethod(btn.dataset.method));
 });
 
+function activateServerTab() {
+  if (!S.connected) return;
+  S.tab = 'server';
+  syncShell();
+  const preferred = S.lastManageRoute
+    || (MANAGEMENT_ROUTES.has(S.route) ? S.route : S.settings.defaultPage);
+  const route = MANAGEMENT_ROUTES.has(preferred) ? preferred : 'dashboard';
+  navigate(route, true);
+}
+
+$('#tab-servers').addEventListener('click', () => navigate('servers', true));
+$('#tab-server').addEventListener('click', () => activateServerTab());
+$('#tab-server-close').addEventListener('click', async (e) => {
+  e.stopPropagation();
+  await disconnectCurrent();
+});
+
+(() => {
+  if (!window.__GUARDSHELL_DESKTOP__ || !window.ipc) return;
+  const send = (action) => { try { window.ipc.postMessage(action); } catch (_) { /* 忽略 */ } };
+  $('#win-min').addEventListener('click', () => send('minimize'));
+  $('#win-max').addEventListener('click', () => send('toggle-max'));
+  $('#win-close').addEventListener('click', () => send('close'));
+  $('#titlebar').addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.target.closest('.tb-actions')) return;
+    send('drag');
+  });
+  $('#titlebar').addEventListener('dblclick', (e) => {
+    if (e.target.closest('.tb-actions')) return;
+    send('toggle-max');
+  });
+})();
+
+$('#auth-close').addEventListener('click', () => closeServerModal());
+$('#auth-cancel').addEventListener('click', () => closeServerModal());
+$('#auth').addEventListener('click', (e) => {
+  if (e.target === $('#auth')) closeServerModal();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && $('#auth').classList.contains('open')) closeServerModal();
+});
+
 $('#connect-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const form = e.currentTarget;
   const data = Object.fromEntries(new FormData(form).entries());
   const button = $('#connect-btn');
+  const method = authMethod();
+  const saveIntent = S.connectIntent === 'save-connect' && S.modalMode !== 'connect';
+  if (S.connectIntent === 'save-connect' && !data.name.trim()) {
+    toast('warn', '请填写机器名称', '保存并连接需要先为这台服务器命名。');
+    return;
+  }
+  S.pendingSave = saveIntent && data.name.trim()
+    ? {
+        name: data.name.trim(),
+        host: data.host,
+        port: Number(data.port) || 22,
+        user: data.user,
+        keyPath: data.keyPath || '',
+        group: data.group || '',
+        remark: data.remark || '',
+      }
+    : null;
+  S.pendingEditOld = saveIntent && S.modalMode === 'edit' ? S.editingName : '';
   busy(button, true, '连接中…');
   $('#auth-notice').innerHTML = '';
   $('#trust-panel').classList.add('hidden');
   try {
-    const method = authMethod();
     const payload = {
       name: data.name,
       host: data.host,
@@ -361,6 +470,8 @@ $('#connect-form').addEventListener('submit', async (e) => {
       S.connection = res.connection || null;
       S.pendingTrust = null;
       noticeOf(res, '已连接');
+      closeServerModal(true);
+      await flushPendingSave();
       enterApp();
     }
   } catch (err) {
@@ -380,6 +491,8 @@ $('#trust-confirm').addEventListener('click', async () => {
       S.connection = res.connection || null;
       S.pendingTrust = null;
       noticeOf(res, '已连接');
+      closeServerModal(true);
+      await flushPendingSave();
       enterApp();
     } else {
       toast('error', '连接失败', (res && res.error) || '未知主机密钥确认失败');
@@ -400,6 +513,12 @@ $('#trust-cancel').addEventListener('click', async () => {
   $('#auth-notice').innerHTML = '';
 });
 
+$('#connect-btn').addEventListener('click', () => { S.connectIntent = 'connect'; });
+$('#save-connect').addEventListener('click', () => {
+  S.connectIntent = 'save-connect';
+  $('#connect-form').requestSubmit();
+});
+
 $('#save-profile').addEventListener('click', async () => {
   const form = $('#connect-form');
   const data = Object.fromEntries(new FormData(form).entries());
@@ -407,10 +526,13 @@ $('#save-profile').addEventListener('click', async () => {
   const button = $('#save-profile');
   busy(button, true, '保存中…');
   try {
+    if (S.modalMode === 'edit' && S.editingName && S.editingName !== data.name.trim()) {
+      await api('/api/profiles/delete', { method: 'POST', body: { name: S.editingName } });
+    }
     const res = await api('/api/profiles/save', {
       method: 'POST',
       body: {
-        name: data.name,
+        name: data.name.trim(),
         host: data.host,
         port: Number(data.port) || 22,
         user: data.user,
@@ -420,8 +542,12 @@ $('#save-profile').addEventListener('click', async () => {
       },
     });
     S.profiles = res.profiles || S.profiles;
+    S.editingName = '';
+    S.connectIntent = '';
     renderProfiles();
     noticeOf(res, '配置已保存');
+    closeServerModal(true);
+    if (!S.connected || S.route === 'servers') navigate('servers', true);
   } catch (err) {
     toast('error', '保存失败', err.message);
   } finally {
@@ -445,21 +571,23 @@ $('#profile-select').addEventListener('change', (e) => {
   setAuthMethod(profile.keyPath ? 'key' : 'password');
 });
 
-$('#disconnect').addEventListener('click', async (e) => {
-  const button = e.currentTarget;
-  busy(button, true, '断开中…');
+async function disconnectCurrent(button = null) {
+  if (button) busy(button, true, '断开中…');
   try {
     const res = await api('/api/disconnect', { method: 'POST' });
     S.connected = false;
     S.connection = null;
+    S.tab = 'servers';
     noticeOf(res, '已断开');
-    showAuth();
+    showLauncher();
   } catch (err) {
     toast('error', '断开失败', err.message);
   } finally {
-    busy(button, false);
+    if (button) busy(button, false);
   }
-});
+}
+
+$('#disconnect').addEventListener('click', (e) => disconnectCurrent(e.currentTarget));
 
 /* ---------------------------------------------------------------- 总览 */
 
@@ -492,23 +620,37 @@ async function loadDashboard(epoch = S.epoch) {
 
   $('#view').innerHTML = `
     <div class="grid">
-      <div class="card col-4">
-        <div class="card-head"><h3>CPU</h3><span class="hint" id="m-cpu-meta">正在采集…</span></div>
-        <div class="metric-value"><span id="m-cpu-pct">—</span><span class="unit">%</span></div>
-        <div class="bar"><i id="m-cpu-bar" style="width:0%"></i></div>
-        <div class="metric-foot" id="m-cpu-load">负载 —</div>
-      </div>
-      <div class="card col-4">
-        <div class="card-head"><h3>内存</h3><span class="hint" id="m-mem-pct">—</span></div>
-        <div class="metric-pair"><b id="m-mem-used">—</b><span class="muted"> / <span id="m-mem-total">—</span></span></div>
-        <div class="bar"><i id="m-mem-bar" style="width:0%"></i></div>
-        <div class="metric-foot">MemAvailable 口径</div>
-      </div>
-      <div class="card col-4">
-        <div class="card-head"><h3>存储</h3><span class="hint" id="m-disk-pct">—</span></div>
-        <div class="metric-pair"><b id="m-disk-used">—</b><span class="muted"> / <span id="m-disk-total">—</span></span></div>
-        <div class="bar"><i id="m-disk-bar" style="width:0%"></i></div>
-        <div class="metric-foot" id="m-disk-mount">根分区</div>
+      <div class="card host-card col-12">
+        <div class="host-head">
+          <div class="host-avatar">◈</div>
+          <div class="host-meta">
+            <div class="host-name">${esc(info ? info.hostname : (S.connection && S.connection.label) || '目标主机')}
+              ${pill('ok', '已连接')}</div>
+            <div class="host-sub">${esc(S.connection ? S.connection.target : '')}${info ? ` · ${esc(info.os)}` : ''}</div>
+          </div>
+          <div class="host-links">
+            <a class="btn tiny" href="#/terminal">命令终端</a>
+            <a class="btn tiny" href="#/sftp">文件管理</a>
+            <a class="btn tiny" href="#/ssh">SSH 管理</a>
+          </div>
+        </div>
+        <div class="host-metrics">
+          <div class="host-metric">
+            <div class="hm-top"><span>CPU</span><span class="hm-number"><b id="m-cpu-pct">—</b><i>%</i></span></div>
+            <div class="bar"><i id="m-cpu-bar"></i></div>
+            <div class="hm-foot"><span id="m-cpu-meta">正在采集…</span><span id="m-cpu-load"></span></div>
+          </div>
+          <div class="host-metric">
+            <div class="hm-top"><span>内存</span><span class="hm-number"><b id="m-mem-used">—</b><i>/ <span id="m-mem-total">—</span></i></span></div>
+            <div class="bar"><i id="m-mem-bar"></i></div>
+            <div class="hm-foot"><span>MemAvailable 口径</span><span id="m-mem-pct">—</span></div>
+          </div>
+          <div class="host-metric">
+            <div class="hm-top"><span>存储</span><span class="hm-number"><b id="m-disk-used">—</b><i>/ <span id="m-disk-total">—</span></i></span></div>
+            <div class="bar"><i id="m-disk-bar"></i></div>
+            <div class="hm-foot"><span id="m-disk-mount">根分区</span><span id="m-disk-pct">—</span></div>
+          </div>
+        </div>
       </div>
 
       <div class="card col-3"><div class="stat"><span class="k">SSH 端口</span>
@@ -518,7 +660,7 @@ async function loadDashboard(epoch = S.epoch) {
         <span class="v small">${ssh ? boolPill(ssh.passwordAuthentication, '已开启', '已关闭') : '—'}</span>
         <span class="muted tiny">公钥：${ssh ? boolPill(ssh.pubkeyAuthentication, '已开启', '已关闭') : '—'}</span></div></div>
       <div class="card col-3"><div class="stat"><span class="k">Fail2ban</span>
-        <span class="v small">${f2b ? (f2b.running ? pill('ok', '运行中') : pill('warn', '未运行')) : '—'}</span>
+        <span class="v small">${f2b ? (f2b.installed ? (f2b.running ? pill('ok', '运行中') : pill('warn', '未运行')) : pill('bad', '未安装')) : '—'}</span>
         <span class="muted tiny">当前封禁 ${f2b ? f2b.jails.reduce((n, j) => n + (j.currentlyBanned || 0), 0) : 0} 个 IP</span></div></div>
       <div class="card col-3"><div class="stat"><span class="k">防火墙</span>
         <span class="v small">${fw ? (fw.active ? pill('ok', fw.kind) : pill('neutral', fw.kind || '未启用')) : '—'}</span>
@@ -1090,6 +1232,18 @@ function openGroupSettings() {
 
 /* ---------------------------------------------------------------- Fail2ban */
 
+async function installFail2ban(btn) {
+  busy(btn, true, '安装中…');
+  try {
+    const res = await api('/api/fail2ban/install', { method: 'POST', body: {} });
+    noticeOf(res, 'Fail2ban 已启用');
+    navigate('fail2ban', true);
+  } catch (err) {
+    toast('error', '安装失败', err.message);
+    busy(btn, false);
+  }
+}
+
 async function loadFail2ban(epoch = S.epoch) {
   const data = await api('/api/fail2ban');
   const st = data.status;
@@ -1110,13 +1264,34 @@ async function loadFail2ban(epoch = S.epoch) {
 
   if (epoch !== S.epoch) return;
 
+  if (st && !st.installed) {
+    $('#view').innerHTML = `
+      <div class="grid">
+        <div class="card install-hero col-12">
+          <div class="install-icon">⚑</div>
+          <div class="grow">
+            <h3>Fail2ban 未安装</h3>
+            <p class="muted">安装并启用后，可根据 SSH 登录失败日志自动封禁暴力破解 IP，并提供 jail 状态、封禁记录与白名单管理。</p>
+            <p class="muted tiny">将使用系统包管理器（apt-get / dnf / yum / zypper / apk）安装，并设置开机自启；需要目标用户具备免密 sudo。</p>
+          </div>
+          <button id="f2b-install" class="btn primary">安装并启用</button>
+        </div>
+        ${(st.warnings || []).length ? `<div class="col-12 stack">${st.warnings.map((w) => banner('warn', '注意', w)).join('')}</div>` : ''}
+      </div>`;
+    $('#f2b-install').onclick = (e) => installFail2ban(e.currentTarget);
+    return;
+  }
+
   $('#view').innerHTML = `
     <div class="grid">
       <div class="card col-12">
         <div class="card-head">
           <h3>${st ? (st.installed ? (st.running ? pill('ok', '运行中') : pill('warn', '未运行')) : pill('bad', '未安装')) : pill('warn', '读取失败')}
             ${st && st.version ? `<span class="muted tiny">v${esc(st.version)}</span>` : ''}</h3>
-          <span class="hint">${st && st.serviceUnit ? `服务单元：<span class="mono">${esc(st.serviceUnit)}</span>` : ''}</span>
+          <div class="row">
+            ${st && st.installed && !st.running ? '<button id="f2b-enable" class="btn tiny primary">启动并启用</button>' : ''}
+            <span class="hint">${st && st.serviceUnit ? `服务单元：<span class="mono">${esc(st.serviceUnit)}</span>` : ''}</span>
+          </div>
         </div>
         ${(st && st.warnings && st.warnings.length) ? `<div class="stack" style="margin-bottom:12px">${st.warnings.map((w) => banner('warn', '注意', w)).join('')}</div>` : ''}
         ${st && st.whitelistIn ? `<p class="muted tiny" style="margin-bottom:10px">白名单来源：<span class="mono">${esc(st.whitelistIn)}</span></p>` : ''}
@@ -1196,6 +1371,9 @@ async function loadFail2ban(epoch = S.epoch) {
       }
     };
   });
+
+  const enable = $('#f2b-enable');
+  if (enable) enable.onclick = (e) => installFail2ban(e.currentTarget);
 
   $$('#view [data-jail-clear]').forEach((btn) => {
     btn.onclick = async () => {
@@ -1915,6 +2093,235 @@ async function loadAudit(epoch = S.epoch) {
   refresh.textContent = '刷新';
   refresh.onclick = () => navigate('audit', true);
   $('#top-actions').appendChild(refresh);
+}
+
+/* ---------------------------------------------------------------- 服务器 / 启动台 */
+
+function serverKey(p) {
+  return `${p.user || ''}@${p.host || ''}:${p.port || 22}`;
+}
+
+function activeServer(p) {
+  return !!(S.connected && S.connection && S.connection.target === serverKey(p));
+}
+
+async function flushPendingSave() {
+  const payload = S.pendingSave;
+  const oldName = S.pendingEditOld;
+  S.pendingSave = null;
+  S.pendingEditOld = '';
+  if (!payload) return;
+  try {
+    if (oldName && oldName !== payload.name) {
+      await api('/api/profiles/delete', { method: 'POST', body: { name: oldName } });
+    }
+    const res = await api('/api/profiles/save', { method: 'POST', body: payload });
+    S.profiles = res.profiles || S.profiles;
+    renderProfiles();
+  } catch (err) {
+    toast('error', '服务器信息未保存', err.message);
+  }
+}
+
+async function loadServers(epoch = S.epoch) {
+  const groups = Array.from(new Set(S.profiles.map((p) => (p.group || '').trim()).filter(Boolean))).sort();
+  $('#view').innerHTML = `
+    <div class="server-toolbar">
+      <button type="button" class="btn primary sm" id="server-add">＋ 添加服务器</button>
+      <input id="server-search" placeholder="搜索名称、地址、用户名或分组" value="${esc(S.serverQuery)}">
+      <select id="server-group">
+        <option value="">全部分组</option>
+        ${groups.map((g) => `<option value="${esc(g)}" ${g === S.serverGroup ? 'selected' : ''}>${esc(g)}</option>`).join('')}
+      </select>
+      <span class="grow"></span>
+      <span class="muted tiny" id="server-count"></span>
+    </div>
+    <div id="server-grid"></div>`;
+
+  $('#server-add').onclick = () => openServerModal(null, 'add');
+  $('#server-search').oninput = (e) => {
+    S.serverQuery = e.target.value;
+    renderServerCards();
+  };
+  $('#server-group').onchange = (e) => {
+    S.serverGroup = e.target.value;
+    renderServerCards();
+  };
+  const grid = $('#server-grid');
+  grid.addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const card = btn.closest('[data-name]');
+    const profile = S.profiles.find((p) => p.name === (card && card.dataset.name));
+    if (!profile) return;
+    if (btn.dataset.act === 'connect') openServerModal(profile, 'connect');
+    if (btn.dataset.act === 'edit') openServerModal(profile, 'edit');
+    if (btn.dataset.act === 'manage') activateServerTab();
+    if (btn.dataset.act === 'delete') {
+      if (!confirm(`删除服务器「${profile.name}」？\n只删除本机保存的连接配置，不会修改远端主机。`)) return;
+      busy(btn, true, '删除中…');
+      try {
+        const res = await api('/api/profiles/delete', { method: 'POST', body: { name: profile.name } });
+        S.profiles = res.profiles || S.profiles;
+        noticeOf(res, '服务器已删除');
+        renderProfiles();
+        renderServerCards();
+      } catch (err) {
+        toast('error', '删除失败', err.message);
+        busy(btn, false);
+      }
+    }
+  });
+  if (epoch !== S.epoch) return;
+  renderServerCards();
+}
+
+function renderServerCards() {
+  const grid = $('#server-grid');
+  if (!grid) return;
+  const q = S.serverQuery.trim().toLowerCase();
+  const list = S.profiles.filter((p) => {
+    if (S.serverGroup && (p.group || '') !== S.serverGroup) return false;
+    if (!q) return true;
+    return [p.name, p.host, p.user, p.group, p.remark]
+      .filter(Boolean)
+      .some((v) => String(v).toLowerCase().includes(q));
+  });
+  const count = $('#server-count');
+  if (count) count.textContent = S.profiles.length ? `显示 ${list.length} / 共 ${S.profiles.length} 台` : '';
+
+  if (!S.profiles.length) {
+    grid.innerHTML = `
+      <div class="card server-empty">
+        <div class="big">▤</div>
+        <h3>还没有服务器</h3>
+        <p class="muted tiny">添加服务器后，这里会像极目「我的桌面」一样列出所有主机。</p>
+        <button type="button" class="btn primary" id="server-empty-add">＋ 添加第一台服务器</button>
+      </div>`;
+    const add = $('#server-empty-add');
+    if (add) add.onclick = () => openServerModal(null, 'add');
+    return;
+  }
+  if (!list.length) {
+    grid.innerHTML = '<div class="card"><div class="empty">没有匹配的服务器，试试其他关键词。</div></div>';
+    return;
+  }
+  grid.innerHTML = `<div class="server-grid">${list.map((p) => {
+    const active = activeServer(p);
+    const initial = (p.name || p.host || '?').trim().charAt(0).toUpperCase();
+    const group = p.group ? `<span class="pill info">${esc(p.group)}</span>` : '';
+    const key = p.keyPath ? '<span class="pill neutral">密钥</span>' : '';
+    const status = active
+      ? '<span class="pill ok">已连接</span>'
+      : '<span class="pill neutral">未连接</span>';
+    return `<article class="server-card" data-name="${esc(p.name)}">
+      <div class="sc-head">
+        <div class="sc-avatar ${active ? '' : 'off'}">${esc(initial)}</div>
+        <div class="sc-meta">
+          <h3>${esc(p.name)}</h3>
+          <p class="mono">${esc(p.user)}@${esc(p.host)}:${esc(p.port || 22)}</p>
+        </div>
+        ${status}
+      </div>
+      ${group || key ? `<div class="sc-tags">${group}${key}</div>` : ''}
+      <div class="sc-remark">${esc(p.remark || '未填写备注')}</div>
+      <div class="sc-actions">
+        ${active
+          ? '<button type="button" class="btn primary sm" data-act="manage">进入管理</button>'
+          : '<button type="button" class="btn primary sm" data-act="connect">连接</button>'}
+        <span class="grow"></span>
+        <button type="button" class="btn ghost sm" data-act="edit">编辑</button>
+        <button type="button" class="btn danger-ghost sm" data-act="delete">删除</button>
+      </div>
+    </article>`;
+  }).join('')}</div>`;
+}
+
+function openServerModal(profile = null, mode = 'add') {
+  S.modalMode = mode;
+  S.editingName = profile && mode === 'edit' ? profile.name : '';
+  S.pendingTrust = null;
+  const form = $('#connect-form');
+  form.reset();
+  form.port.value = 22;
+  if (profile) {
+    form.name.value = profile.name || '';
+    form.host.value = profile.host || '';
+    form.port.value = profile.port || 22;
+    form.user.value = profile.user || 'root';
+    form.group.value = profile.group || '';
+    form.remark.value = profile.remark || '';
+    form.keyPath.value = profile.keyPath || '';
+    setAuthMethod(profile.keyPath ? 'key' : 'password');
+  } else {
+    form.user.value = 'root';
+    setAuthMethod('password');
+  }
+  form.password.value = '';
+  form.passphrase.value = '';
+  $('#auth-context').textContent = mode === 'edit' ? '编辑服务器' : (mode === 'connect' ? '连接服务器' : '添加服务器');
+  const canSave = mode !== 'connect';
+  $('#save-profile').classList.toggle('hidden', !canSave);
+  $('#save-connect').classList.toggle('hidden', !canSave);
+  $('#connect-btn').textContent = '连接';
+  S.connectIntent = '';
+  $('#auth-notice').innerHTML = '';
+  $('#trust-panel').classList.add('hidden');
+  $('#auth').classList.remove('hidden');
+  $('#auth').classList.add('open');
+  document.body.classList.add('modal-open');
+  setTimeout(() => form.host.focus(), 60);
+}
+
+function closeServerModal(silent = false) {
+  const el = $('#auth');
+  if (!el) return;
+  el.classList.add('hidden');
+  el.classList.remove('open');
+  document.body.classList.remove('modal-open');
+  S.modalMode = '';
+  S.connectIntent = '';
+  if (!silent) {
+    S.pendingSave = null;
+    S.pendingEditOld = '';
+    S.editingName = '';
+  }
+  if (!silent && S.route === 'servers') renderServerCards();
+}
+
+async function loadAbout(epoch = S.epoch) {
+  const paths = S.paths || {};
+  const row = (k, v) => `<div class="about-row"><span class="k">${esc(k)}</span><span class="v mono">${esc(v || '—')}</span></div>`;
+  $('#view').innerHTML = `
+    <div class="grid">
+      <div class="card col-8">
+        <div class="brand" style="margin-bottom:16px">
+          <div class="brand-logo"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2 4 5.5v6.2c0 5 3.4 9.1 8 10.3 4.6-1.2 8-5.3 8-10.3V5.5L12 2Zm0 3.1 5 2.2v4.4c0 3.6-2.2 6.7-5 7.8-2.8-1.1-5-4.2-5-7.8V7.3l5-2.2Zm-1 9.6 4.3-4.3-1.4-1.4L11 12l-1.6-1.6-1.4 1.4L11 14.7Z"/></svg></div>
+          <div><h1>GuardShell</h1><p class="muted">SSH 安全面板 · 远程连接加固与审计</p></div>
+        </div>
+        <p class="muted" style="line-height:1.8">面向单台 Linux 主机的 SSH 安全控制台：连接管理、SSH 加固、用户与登录审计、Fail2ban、防火墙、文件管理与命令终端。所有控制只在目标主机上执行，界面与配置保存在本机。</p>
+        <div class="about-list" style="margin-top:16px">
+          ${row('版本', `GuardShell ${S.version}`)}
+          ${row('技术栈', 'Rust · axum · russh · WebView2')}
+          ${row('界面', '单页 HTML/CSS/JS，本地回环访问')}
+          ${row('安全模型', '仅监听 127.0.0.1，Cookie + CSRF 保护')}
+          ${row('密码处理', '不落盘；仅本次连接使用')}
+        </div>
+      </div>
+      <div class="card col-4">
+        <div class="card-head"><h3>本机数据</h3><span class="hint">只读</span></div>
+        <div class="about-list">
+          ${row('设置文件', paths.settings)}
+          ${row('服务器配置', paths.profiles)}
+          ${row('审计日志', paths.audit)}
+          ${row('known_hosts', paths.knownHosts)}
+        </div>
+        <div class="notice warn" style="margin-top:16px">
+          <strong>提示</strong>
+          <span>管理操作依赖目标用户的免密 sudo（NOPASSWD）。密码与私钥口令不会写入上述文件。</span>
+        </div>
+      </div>
+    </div>`;
 }
 
 /* ---------------------------------------------------------------- 启动 */

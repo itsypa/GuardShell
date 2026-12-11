@@ -151,10 +151,8 @@ mod tests {
     use super::*;
 
     fn temp_store(tag: &str) -> (SettingsStore, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "guardshell-settings-{}-{tag}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("guardshell-settings-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = SettingsStore::new(Some(dir.join("settings.json"))).unwrap();
         (store, dir)

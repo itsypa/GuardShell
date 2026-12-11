@@ -177,12 +177,140 @@ fn last_token(s: &str) -> String {
 }
 
 async fn docker_present<R: Runner + ?Sized>(r: &R) -> bool {
-    run(
-        r,
-        "test -f /.dockerenv || command -v docker >/dev/null 2>&1",
-    )
-    .await
-    .is_ok()
+    run(r, "test -f /.dockerenv || test -S /var/run/docker.sock")
+        .await
+        .is_ok()
+}
+
+/// 支持的包管理器（按探测顺序）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageManager {
+    Apt,
+    Dnf,
+    Yum,
+    Zypper,
+    Apk,
+}
+
+impl PackageManager {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Apt => "apt-get",
+            Self::Dnf => "dnf",
+            Self::Yum => "yum",
+            Self::Zypper => "zypper",
+            Self::Apk => "apk",
+        }
+    }
+
+    fn install_command(self) -> &'static str {
+        match self {
+            Self::Apt => "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y fail2ban",
+            Self::Dnf => "sudo -n dnf install -y fail2ban",
+            Self::Yum => "sudo -n yum install -y fail2ban",
+            Self::Zypper => "sudo -n zypper --non-interactive install fail2ban",
+            Self::Apk => "sudo -n apk add fail2ban",
+        }
+    }
+}
+
+async fn detect_package_manager<R: Runner + ?Sized>(r: &R) -> Option<PackageManager> {
+    for (pm, bin) in [
+        (PackageManager::Apt, "apt-get"),
+        (PackageManager::Dnf, "dnf"),
+        (PackageManager::Yum, "yum"),
+        (PackageManager::Zypper, "zypper"),
+        (PackageManager::Apk, "apk"),
+    ] {
+        if command_exists(r, bin).await {
+            return Some(pm);
+        }
+    }
+    None
+}
+
+fn missing_package_output(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("unable to locate package")
+        || lower.contains("no match for argument")
+        || lower.contains("no package")
+        || lower.contains("package 'fail2ban' not found")
+        || lower.contains("not found in repositories")
+}
+
+/// 安装并启用 fail2ban。
+///
+/// 已安装时只做启用与启动，方便“未运行”状态下直接恢复服务。
+/// 安装使用系统包管理器，全部命令通过 `sudo -n` 执行。
+pub async fn install_fail2ban<R: Runner + ?Sized>(r: &R) -> Result<OpResult, SecurityError> {
+    let mut res = OpResult::new("");
+    let already_installed = command_exists(r, FAIL2BAN_CLIENT_BIN).await;
+
+    if !already_installed {
+        let pm = detect_package_manager(r).await.ok_or_else(|| {
+            SecurityError::Other(
+                "未找到支持的包管理器（apt-get / dnf / yum / zypper / apk），请手动安装 fail2ban"
+                    .into(),
+            )
+        })?;
+        res.add_step(format!("使用 {} 安装 fail2ban", pm.label()));
+        let cmd = pm.install_command();
+        match run(r, cmd).await {
+            Ok(_) => {}
+            Err(err) if pm == PackageManager::Apt && missing_package_output(err.output()) => {
+                // 软件源索引过期时先刷新一次再重试。
+                res.add_warning("软件源索引可能过期，已执行 apt-get update 后重试");
+                run(r, "sudo -n apt-get update").await?;
+                run(r, cmd).await?;
+            }
+            Err(err) => return Err(err),
+        }
+        if !command_exists(r, FAIL2BAN_CLIENT_BIN).await {
+            return Err(SecurityError::Other(
+                "安装命令已结束，但仍未找到 fail2ban-client；请确认目标机软件源可用".into(),
+            ));
+        }
+        res.add_step("fail2ban 安装完成");
+    } else {
+        res.add_step("fail2ban 已安装，跳过安装步骤");
+    }
+
+    if systemd_present(r).await {
+        match run(r, "sudo -n systemctl enable --now fail2ban").await {
+            Ok(_) => res.add_step("已设置开机自启并启动 fail2ban"),
+            Err(systemd_err) => {
+                // 容器或 WSL 里可能只有 systemctl 命令而没有运行中的 systemd。
+                if command_exists(r, "service").await
+                    && run(r, "sudo -n service fail2ban start").await.is_ok()
+                {
+                    res.add_step("systemd 不可用，已通过 service 启动 fail2ban");
+                    res.add_warning("systemd 未运行，无法保证开机自启；请在宿主环境确认启动方式");
+                } else {
+                    return Err(systemd_err);
+                }
+            }
+        }
+    } else if command_exists(r, "service").await {
+        run(r, "sudo -n service fail2ban start").await?;
+        res.add_step("已通过 service 启动 fail2ban");
+        res.add_warning("未检测到 systemd，无法保证开机自启，请确认系统启动脚本");
+    } else {
+        res.add_warning("未检测到 systemd 或 service，需自行设置 fail2ban 开机启动");
+    }
+
+    if fail2ban_running(r).await {
+        res.message = if already_installed {
+            "fail2ban 已在运行".to_string()
+        } else {
+            "fail2ban 已安装并启用".to_string()
+        };
+    } else {
+        res.message = "fail2ban 已安装".to_string();
+        res.add_warning(
+            "服务尚未确认运行；请检查 fail2ban 日志或 service/systemctl 状态后重试".to_string(),
+        );
+    }
+    Ok(res)
 }
 
 /// 汇总 fail2ban 状态。未安装时返回 `installed = false` 而不是错误。
@@ -449,14 +577,66 @@ async fn read_whitelist<R: Runner + ?Sized>(r: &R) -> (Vec<String>, String) {
     (list, "各 jail 的 ignoreip 汇总".to_string())
 }
 
+fn is_hostname(token: &str) -> bool {
+    if token.len() < 3 || !token.contains('.') {
+        return false;
+    }
+    if !token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return false;
+    }
+    let Some(last) = token.rsplit('.').next() else {
+        return false;
+    };
+    last.len() >= 2 && last.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn is_ip_or_cidr(token: &str) -> bool {
+    let token = token.trim_matches(|c: char| c == '|' || c == ',' || c == '-');
+    if token.is_empty() {
+        return false;
+    }
+    let (addr, prefix) = match token.split_once('/') {
+        Some((addr, prefix)) => (addr, Some(prefix)),
+        None => (token, None),
+    };
+    let Ok(addr) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if let Some(prefix) = prefix {
+        let Ok(prefix) = prefix.parse::<u8>() else {
+            return false;
+        };
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix > max {
+            return false;
+        }
+    }
+    true
+}
+
+/// 解析 ignoreip 值，也兼容 `fail2ban-client get <jail> ignoreip` 的带说明文本输出。
 fn parse_ip_list(s: &str) -> Vec<String> {
     let mut out: Vec<String> = s
-        .replace(',', " ")
-        .split_whitespace()
-        .filter(|f| !f.is_empty())
-        .map(|f| f.to_string())
+        .lines()
+        .flat_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix('|').unwrap_or(line).trim();
+            let line = line.strip_prefix("- ").unwrap_or(line).trim();
+            line.split(|c: char| c == ',' || c.is_whitespace())
+        })
+        .filter(|token| !token.is_empty() && !token.starts_with('#'))
+        .filter(|token| is_ip_or_cidr(token) || is_hostname(token))
+        .map(|token| {
+            token
+                .trim_matches(|c: char| c == '|' || c == ',' || c == '-')
+                .to_string()
+        })
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -792,6 +972,12 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_ip_list_ignores_client_explanatory_text() {
+        let out = "These IP addresses/networks are ignored:\n|  - 127.0.0.1/8\n|  - ::1";
+        assert_eq!(parse_ip_list(out), vec!["127.0.0.1/8", "::1"]);
+    }
+
     #[tokio::test]
     async fn report_returns_not_installed_without_fail2ban() {
         let fake = FakeRunner::new();
@@ -801,6 +987,58 @@ mod tests {
         assert!(!st.running);
         assert!(st.jails.is_empty());
         assert!(st.warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_uses_apt_and_enables_service() {
+        let fake = FakeRunner::new();
+        fake.push_err("", 1); // command -v fail2ban-client
+        fake.push_ok(""); // command -v apt-get
+        fake.push_ok(""); // apt-get install
+        fake.push_ok(""); // command -v fail2ban-client (verify)
+        fake.push_ok(""); // command -v systemctl
+        fake.push_ok(""); // systemctl enable --now
+        fake.push_ok(""); // command -v systemctl (running check)
+        fake.push_ok(""); // command -v systemctl (active_unit_no_sudo)
+        fake.push_ok(""); // systemctl is-active
+        let res = install_fail2ban(&fake).await.expect("install_fail2ban");
+        assert!(res.message.contains("已安装并启用"), "{}", res.message);
+        let commands = fake.commands();
+        assert!(commands
+            .iter()
+            .any(|c| c.contains("apt-get install -y fail2ban")));
+        assert!(commands
+            .iter()
+            .any(|c| c.contains("systemctl enable --now fail2ban")));
+    }
+
+    #[tokio::test]
+    async fn install_without_package_manager_reports_error() {
+        let fake = FakeRunner::new();
+        for _ in 0..6 {
+            fake.push_err("", 1); // fail2ban-client + 5 个包管理器
+        }
+        let err = install_fail2ban(&fake)
+            .await
+            .expect_err("没有包管理器时应报错");
+        assert!(err.to_string().contains("未找到支持的包管理器"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn install_existing_fail2ban_only_enables() {
+        let fake = FakeRunner::new();
+        fake.push_ok(""); // command -v fail2ban-client
+        fake.push_ok(""); // command -v systemctl
+        fake.push_ok(""); // systemctl enable
+        fake.push_ok(""); // command -v systemctl
+        fake.push_ok(""); // command -v systemctl (active_unit_no_sudo)
+        fake.push_ok(""); // systemctl is-active
+        let res = install_fail2ban(&fake).await.expect("install_fail2ban");
+        assert!(res.message.contains("已在运行"), "{}", res.message);
+        assert!(!fake
+            .commands()
+            .iter()
+            .any(|c| c.contains("apt-get install")));
     }
 
     #[tokio::test]
