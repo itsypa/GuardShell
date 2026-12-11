@@ -11,15 +11,19 @@ GuardShell 是运行在**本机（Windows / macOS / Linux 桌面）**的 SSH 安
 ## 2. 运行与构建
 
 ```bash
-# 直接运行（Windows 默认打开内置桌面窗口；其他平台回退默认浏览器）
+# 直接运行（默认打开自绘桌面窗口）
 go run .
 go run . -addr 127.0.0.1:8899
-go run . -desktop=false        # 不打开桌面窗口，改用默认浏览器
+go run . -desktop=false        # 不打开桌面窗口，改用浏览器访问 Web 界面
 go run . -no-browser           # 仅启动本地服务（自测/调试用）
 
 # 构建（版本号通过 ldflags 注入；-H=windowsgui 让桌面版不显示控制台窗口）
 go build -ldflags "-X main.version=1.0.0 -H=windowsgui" -o guardshell.exe .
 ```
+
+> 桌面窗口基于 Fyne 自绘，需要 CGO 与 gcc（Windows 建议 MinGW-w64，本机为
+> `C:\Users\itsypa\tools\mingw64\bin`）；首次构建会编译 OpenGL 相关依赖，耗时较长。
+> 纯 Web 模式可不依赖 gcc 构建（不含桌面包，请只构建主包）：`CGO_ENABLED=0 go build -o guardshell-web.exe .`。
 
 命令行参数：
 
@@ -30,7 +34,7 @@ go build -ldflags "-X main.version=1.0.0 -H=windowsgui" -o guardshell.exe .
 | `-profiles` / `-audit` | 用户配置目录 | 连接配置 / 审计日志 |
 | `-timeout` | `30s` | 单条远端命令超时 |
 | `-idle-timeout` | `12h` | 缓存 SSH 连接的空闲回收时间 |
-| `-desktop` | `true` | Windows 使用内置 WebView2 桌面窗口；其他平台回退默认浏览器 |
+| `-desktop` | `true` | 打开自绘桌面窗口（Fyne）；`-desktop=false` 时用浏览器访问 Web 界面 |
 | `-no-browser` | `false` | 仅启动本地服务，不打开桌面窗口或浏览器 |
 | `-allow-remote` | `false` | 允许监听非回环地址（默认拒绝） |
 | `-version` | — | 打印版本后退出 |
@@ -64,6 +68,20 @@ ui/
   template_funcs.go         模板辅助函数
   templates/*.html          base + 8 个页面模板
   static/style.css, app.js  桌面式样式、时钟与前端交互（确认对话框、防重复提交）
+internal/nativeui/          自绘桌面端（Fyne 2.6，独立于 Web 界面）
+  app.go                    应用外壳：顶栏、分组导航、时钟、页面切换、通用对话框
+  theme.go                  暗色主题、中文字体（simhei.ttf）、控件尺寸
+  state.go                  连接管理器、profiles.json、audit.log、humanSize
+  state_test.go             配置存储 / 审计日志 / 大小格式化的单元测试
+  page_connect.go           连接页（TOFU 指纹确认、配置保存/载入）
+  page_dashboard.go         总览（主机/SSH/防火墙/Fail2ban 四卡片）
+  page_ssh.go               加固（端口修改、密码/公钥登录、重启）
+  page_fail2ban.go          封禁（jail 状态、封禁/解封、白名单）
+  page_firewall.go          防火墙（规则、封禁/放行、放行端口）
+  page_audit.go             审计（最近 200 条）
+  page_terminal.go          终端（单条命令执行器）
+  page_files.go             SFTP 文件管理（导航/上传/下载/重命名/删除/新建/编辑）
+  widgets.go                卡片、标签、横幅、结果步骤等自绘通用部件
 ```
 
 ## 4. 关键设计决策
@@ -116,7 +134,7 @@ ui/
 - `GET /{$}` 精确匹配根路径，未知路径返回 404；`/favicon.ico` 返回 204。
 - 界面采用桌面式布局（参考 GMSSH 的交互形态，未复用其代码/资源）：左侧 Dock 图标导航、窗口式卡片、顶部时钟、连接状态胶囊；未连接时显示单窗口连接页。窄屏下 Dock 转为横向图标条。
 - 左侧 Dock 按功能分组：**主机**（总览）、**SSH**（加固 / 终端 / 审计）、**防火墙**（防火墙 / 封禁）、**文件**（SFTP 文件管理）；当前页高亮，未连接时入口指回连接页并提示“尚未连接服务器”。
-- 桌面窗口与浏览器共用同一套页面；窗口最小化/关闭即退出程序，`Ctrl+C` 也会关闭窗口后干净退出。
+- 桌面窗口为 Fyne 自绘界面（`internal/nativeui`），与 Web 版共用同一后端服务；`-desktop=false` 可切回浏览器界面。关闭窗口即退出程序，`Ctrl+C` 同样干净退出。
 
 ### 4.7 文件管理（SFTP）
 
@@ -127,12 +145,13 @@ ui/
 - 删除目录必须显式勾选“递归删除”，且拒绝删除 `/`；符号链接按链接本身处理（`Lstat`），不会递归进入。
 - 所有写操作均校验 CSRF、写入审计（`sftp.upload/download/rename/delete/mkdir/save`），并带 `data-confirm` 二次确认。
 
-### 4.8 桌面模式（WebView2）
+### 4.8 桌面模式（Fyne 自绘）
 
-- 默认以原生窗口运行：`desktop_windows.go` 用 `github.com/jchv/go-webview2` 创建 WebView2 窗口，加载本地 `http://127.0.0.1:<port>/`；非 Windows 构建使用 `desktop_other.go` 回退默认浏览器。
-- WebView2/COM 的窗口与消息循环必须固定在同一个 OS 线程：`newDesktopWindow` 内 `runtime.LockOSThread()`，`Run()` 在主 goroutine 同步执行；退出信号只调用线程安全的 `Terminate()`，窗口关闭后再 `Shutdown` HTTP 服务。
-- WebView2 用户数据目录为 `%AppData%\guardshell\webview2`；启动前用 `waitHTTPReady` 轮询 `/favicon.ico`，避免窗口先于 HTTP 服务加载出现连接错误。
-- 创建窗口失败（未安装 WebView2 运行时、多实例占用同一数据目录等）时记录警告并回退默认浏览器，不影响服务本身。
+- 默认以 Fyne（`fyne.io/fyne/v2` v2.6.3）自绘原生窗口运行，不依赖 WebView2/浏览器内核；界面元素全部由 Go 绘制，窗口内直接调用后端服务，不再经过 HTTP。
+- `main.go` 在 `-desktop` 时调用 `nativeui.Run`；`internal/nativeui` 负责顶栏、左侧分组导航（主机 / SSH / 防火墙 / 文件）、页面切换、对话框与主题；后端复用 `internal/sshconn`、`internal/security`、`internal/filemgr` 与 `ui.Profile`。
+- 中文字体使用系统 `C:\Windows\Fonts\simhei.ttf`（通过 `fyne.NewStaticResource` 注入主题），避免默认字体缺字；主题为暗色（背景 #0b1220、面板 #121e32、强调色 #38bdf8）。
+- 所有远端调用都在后台 goroutine 中执行（`runAsync`），完成后经 `fyne.Do` 回到 UI 线程；连接失败/校验失败用对话框提示，未连接时点击导航会提示“尚未连接服务器”并回到连接页。
+- 构建需要 CGO + gcc；`desktop_native.go`（`//go:build cgo`）负责注入窗口启动函数，`CGO_ENABLED=0` 构建时只有 Web 模式，`-desktop` 会提示改用 `-desktop=false`。窗口创建失败会记录错误并退出。
 
 ## 5. 测试与验证
 
@@ -147,6 +166,7 @@ go test ./...
 - `internal/filemgr`：路径校验、真实 SFTP 服务端（内存管道）上的上传/下载/重命名/在线保存/递归删除/根目录拒绝、二进制与大文件识别、覆盖上传保留权限（Windows 跳过权限断言）。
 - `ui`：profiles 落盘/覆盖/删除、审计日志顺序与时间、模板函数（时间、端口、是/否/字节）、全部页面模板渲染、以及基于内置 SSH 服务器的端到端流程（首次连接指纹确认 → 连接成功 → 各功能页渲染 → 终端执行 → 审计记录，且不泄露密码）。
 - 集成测试 `internal/sshconn/sshserver_test.go` 内置最小 SSH 服务器（ed25519 主机密钥、密码认证、exec），无需 Docker/真实服务器即可覆盖真实 goph 连接路径。
+- `internal/nativeui`：连接配置存储（保存/覆盖/删除、Windows 跳过 0600 权限断言）、审计日志（倒序/条数/空指针安全）、`humanSize` 单位换算。
 
 ### 5.2 已执行的手工验证（Windows，回环）
 
@@ -155,6 +175,7 @@ go test ./...
 - 未连接访问 `/dashboard`、`/ssh`、`/fail2ban`、`/firewall`、`/terminal`、`/sftp` 均 303 回首页。
 - 保存连接配置后首页正确回显；审计日志不包含密码明文。
 - `go build ./...`、`go vet ./...`、`gofmt -l` 均通过。
+- 桌面窗口（Fyne）：启动、中文显示、分组导航点击、未连接提示对话框、空表单校验、真实 SSH 的 TOFU 指纹确认对话框均已在窗口内手工验证。
 
 ### 5.3 未在此环境验证的部分
 
@@ -179,7 +200,7 @@ go test ./...
 
 ## 6. 已知限制与后续工作
 
-1. **桌面窗口依赖 WebView2 运行时**：Windows 10/11 通常自带；精简系统需安装 Microsoft Edge WebView2 Runtime。未安装时会自动回退默认浏览器。同一用户同时只应运行一个实例（WebView2 用户数据目录独占）。
+1. **桌面窗口为 Fyne 自绘**：需要 OpenGL 可用的桌面环境与 CGO/gcc 构建；无图形环境（服务器/精简系统）请用 `-desktop=false` 的 Web 模式。界面为代码绘制，未做高 DPI 逐档适配与屏幕阅读器支持。
 2. **SFTP 无进度与断点续传**：上传/下载为整文件流式传输；上传上限 100 MiB、在线编辑上限 256 KiB、预览上限 64 KiB（超过 2 MiB 不读取）。未实现 chmod/chown、符号链接跟随、目录打包下载与传输进度条；大文件建议用独立 SFTP 客户端。
 3. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
 4. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
@@ -191,4 +212,4 @@ go test ./...
 - 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。
 - 2026-12-11：桌面化 UI 与文件管理增强（参考 GMSSH 交互形态）：左侧 Dock/窗口式布局/顶部时钟；SFTP 上传、下载、重命名、删除、新建目录、在线编辑（`internal/filemgr/ops.go`、`ui/handlers_sftp.go`），带大小限制、原子替换、路径穿越防护、CSRF 与审计；补单元测试并在 WSL 真实 SSH 环境走通全链路。
 - 2026-12-11：WSL2 + Ubuntu 24.04 真实环境实测；补齐 SFTP 目录导航与预览；修复 `ssh.socket` 激活模式端口切换（socket 覆盖目录、停止服务后 `/run/sshd` 缺失导致 `sshd -t` 失败）与重启逻辑，22↔2222 往返验证通过。
-- 2026-12-11：按需求改为桌面应用（WebView2 原生窗口，默认 `-desktop`），左侧 Dock 按「主机 / SSH / 防火墙 / 文件」分组；修复 WebView2 UI 线程导致窗口无响应的问题（主 goroutine + `LockOSThread`），并做窗口内点击导航验证。
+- 2026-12-11：按需求改为桌面应用，左侧 Dock 按「主机 / SSH / 防火墙 / 文件」分组；先以 WebView2 实现，随后按要求改为 **Fyne 自绘界面**（`internal/nativeui`）：九个页面、暗色主题、中文字体、TOFU 指纹确认、统一对话框与异步加载，移除 WebView2 依赖；补 nativeui 单元测试并做窗口内交互验证。
