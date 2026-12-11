@@ -747,3 +747,53 @@ func persistFirewall(r Runner, kind FirewallKind) (string, []string) {
 		return "无需持久化", nil
 	}
 }
+
+// OpenFirewallPort 尽量在当前生效的防火墙上放行 TCP 端口（用于 SSH 端口变更）。
+// 失败时返回错误，由调用方决定是否继续；不会隐式安装防火墙。
+func OpenFirewallPort(r Runner, port int) (*Result, error) {
+	if err := ValidatePort(port); err != nil {
+		return nil, err
+	}
+	st, err := DetectFirewall(r)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Active {
+		return nil, errors.New("未检测到正在运行的防火墙")
+	}
+	res := &Result{Message: fmt.Sprintf("已在 %s 放行 TCP %d", st.Kind, port)}
+
+	switch st.Kind {
+	case FirewallFirewalld:
+		portSpec := fmt.Sprintf("%d/tcp", port)
+		cmd := fmt.Sprintf("sh -c 'firewall-cmd --add-port=%s && firewall-cmd --permanent --add-port=%s'", portSpec, portSpec)
+		if _, err := run(r, sudoSh(cmd)); err != nil {
+			return nil, fmt.Errorf("firewalld 放行端口失败: %w", err)
+		}
+		res.AddStep("firewall-cmd 已放行 %s（运行期 + 永久）", portSpec)
+
+	case FirewallUFW:
+		rule := fmt.Sprintf("%d/tcp", port)
+		if _, err := run(r, "sudo -n ufw allow "+rule+" 2>&1"); err != nil {
+			return nil, fmt.Errorf("ufw 放行端口失败: %w", err)
+		}
+		res.AddStep("ufw 已放行 %s", rule)
+
+	case FirewallIPTables:
+		rule := fmt.Sprintf("-p tcp --dport %d -j ACCEPT", port)
+		cmd := fmt.Sprintf("sh -c 'iptables -w 5 -C INPUT %s 2>/dev/null || iptables -w 5 -I INPUT 1 %s'", rule, rule)
+		if _, err := run(r, sudoSh(cmd)); err != nil {
+			return nil, fmt.Errorf("iptables 放行端口失败: %w", err)
+		}
+		res.AddStep("iptables 已在 INPUT 链首部插入放行规则")
+		msg, warns := persistFirewall(r, FirewallIPTables)
+		res.AddWarning("iptables 放行规则持久化：%s", msg)
+		for _, w := range warns {
+			res.AddWarning("%s", w)
+		}
+
+	default:
+		return nil, fmt.Errorf("未检测到受支持的防火墙（firewalld/ufw/iptables）")
+	}
+	return res, nil
+}

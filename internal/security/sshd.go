@@ -554,6 +554,18 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 		return nil, err
 	}
 
+	// 端口冲突检测：与当前 SSH 端口相同时按幂等处理；被其他进程监听则直接拒绝。
+	if eff, _, e := sshdEffective(r, sshd); e == nil {
+		for _, v := range eff["port"] {
+			if strings.TrimSpace(v) == fmt.Sprint(port) {
+				return &Result{Message: fmt.Sprintf("SSH 端口已经是 %d，无需修改", port)}, nil
+			}
+		}
+	}
+	if ports, known := listeningPorts(r); known && ports[port] {
+		return nil, fmt.Errorf("端口 %d 已被占用（ss/netstat 检测到监听），请换一个端口", port)
+	}
+
 	backup, err := backupFile(r, sshdConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("修改端口前备份失败，已中止: %w", err)
@@ -572,6 +584,19 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 		return nil, fmt.Errorf("sshd 配置语法校验失败，已自动回滚: %v; 输出: %s", err, out)
 	}
 	res.AddStep("sshd -t 语法校验通过")
+
+	// 尽力自动在现有防火墙上放行新端口，避免重启后把自己挡在门外。
+	if fw, ferr := OpenFirewallPort(r, port); ferr != nil {
+		res.AddWarning("未能自动在防火墙放行 %d/tcp：%v；若远端启用了防火墙，请先手动放行再断开当前会话", port, ferr)
+	} else if fw != nil {
+		res.AddStep("%s", fw.Message)
+		for _, step := range fw.Steps {
+			res.AddStep("%s", step)
+		}
+		for _, w := range fw.Warnings {
+			res.AddWarning("%s", w)
+		}
+	}
 
 	// 检查是否还有其他 Port 来源（Include 文件）。
 	for _, d := range parseSSHDConfig(text) {
@@ -644,7 +669,7 @@ func ChangeSSHPort(r Runner, port int) (*Result, error) {
 	}
 
 	res.AddStep("已确认端口 %d 处于监听状态", port)
-	res.AddWarning("当前会话不会被断开，但新连接必须使用端口 %d；若配置了防火墙，请记得放行该端口", port)
+	res.AddWarning("当前会话不会被断开，但新连接必须使用端口 %d", port)
 	res.AddWarning("建议保留当前终端，另开一个终端验证新端口可登录后再关闭旧会话")
 	return res, nil
 }
