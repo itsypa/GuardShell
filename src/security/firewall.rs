@@ -59,6 +59,8 @@ pub struct FirewallStatus {
     pub blocked: Vec<FirewallRule>,
     pub allowed: Vec<FirewallRule>,
     pub persist_hint: String,
+    /// 当前 iptables 是否具备重启持久化条件（false 时前端提供安装入口）。
+    pub persist_ready: bool,
     pub warnings: Vec<String>,
 }
 
@@ -132,27 +134,44 @@ pub async fn detect_firewall<R: Runner + ?Sized>(r: &R) -> Result<FirewallStatus
         }
         Err(err) => st.warnings.push(format!("读取现有规则失败: {err}")),
     }
-    st.persist_hint = persist_hint(st.kind, r).await;
+    let (hint, ready) = persist_hint(st.kind, r).await;
+    st.persist_hint = hint;
+    st.persist_ready = ready;
+    if st.kind == FirewallKind::Iptables && !ready {
+        st.warnings.push(
+            "未找到 netfilter-persistent 或 /etc/iptables，iptables 规则重启后会丢失；点击“安装持久化并保存”可自动安装并保存当前规则"
+                .to_string(),
+        );
+    }
     Ok(st)
 }
 
-async fn persist_hint<R: Runner + ?Sized>(kind: FirewallKind, r: &R) -> String {
+async fn persist_hint<R: Runner + ?Sized>(kind: FirewallKind, r: &R) -> (String, bool) {
     match kind {
-        FirewallKind::Firewalld => {
-            "firewalld 的 --permanent 规则会写入磁盘，重启后仍然生效".to_string()
-        }
-        FirewallKind::Ufw => "ufw 的规则会写入 /etc/ufw，重启后仍然生效".to_string(),
+        FirewallKind::Firewalld => (
+            "firewalld 的 --permanent 规则会写入磁盘，重启后仍然生效".to_string(),
+            true,
+        ),
+        FirewallKind::Ufw => (
+            "ufw 的规则会写入 /etc/ufw，重启后仍然生效".to_string(),
+            true,
+        ),
         FirewallKind::Iptables => {
             if command_exists(r, "netfilter-persistent").await {
-                return "将通过 netfilter-persistent save 持久化".to_string();
+                return ("将通过 netfilter-persistent save 持久化".to_string(), true);
             }
             if remote_file_exists(r, "/etc/iptables").await.0 {
-                return "将保存到 /etc/iptables/rules.v4 / rules.v6".to_string();
+                return (
+                    "将保存到 /etc/iptables/rules.v4 / rules.v6".to_string(),
+                    true,
+                );
             }
-            "警告：未找到 netfilter-persistent 或 /etc/iptables，iptables 规则重启后会丢失"
-                .to_string()
+            if remote_file_exists(r, "/etc/sysconfig/iptables").await.0 {
+                return ("将通过 service iptables save 持久化".to_string(), true);
+            }
+            ("规则重启后会丢失".to_string(), false)
         }
-        FirewallKind::None => String::new(),
+        FirewallKind::None => (String::new(), false),
     }
 }
 
@@ -1031,6 +1050,17 @@ async fn persist_firewall<R: Runner + ?Sized>(r: &R, kind: FirewallKind) -> (Str
                 }
                 return ("/etc/iptables/rules.v4".to_string(), warnings);
             }
+            if remote_file_exists(r, "/etc/sysconfig/iptables").await.0 {
+                let script = if command_exists(r, "service").await {
+                    "service iptables save".to_string()
+                } else {
+                    "iptables-save > /etc/sysconfig/iptables".to_string()
+                };
+                if let Err(err) = run(r, &sudo_sh(&script)).await {
+                    warnings.push(format!("保存到 /etc/sysconfig/iptables 失败: {err}"));
+                }
+                return ("/etc/sysconfig/iptables".to_string(), warnings);
+            }
             if command_exists(r, "iptables-save").await {
                 warnings.push(
                     "未找到 netfilter-persistent 或 /etc/iptables，当前规则不会在重启后保留；可安装 iptables-persistent 后重试"
@@ -1043,6 +1073,65 @@ async fn persist_firewall<R: Runner + ?Sized>(r: &R, kind: FirewallKind) -> (Str
         }
         FirewallKind::None => ("无需持久化".to_string(), warnings),
     }
+}
+
+/// 安装 iptables 持久化组件并保存当前规则。
+pub async fn persist_iptables<R: Runner + ?Sized>(r: &R) -> Result<OpResult, SecurityError> {
+    let kind = detect_kind(r).await?;
+    if kind != FirewallKind::Iptables {
+        return Ok(OpResult::new("当前防火墙不是 iptables，无需安装持久化"));
+    }
+    let (_, ready) = persist_hint(kind, r).await;
+    let mut res = OpResult::new("");
+    if !ready {
+        if command_exists(r, "apt-get").await {
+            res.add_step("使用 apt-get 安装 iptables-persistent");
+            if let Err(err) = run(
+                r,
+                "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent 2>&1",
+            )
+            .await
+            {
+                let text = err.to_string();
+                if text.contains("Unable to locate")
+                    || text.contains("404")
+                    || text.contains("has no installation candidate")
+                {
+                    res.add_warning("软件源索引可能过期，已执行 apt-get update 后重试");
+                    run(r, "sudo -n apt-get update 2>&1").await?;
+                    run(
+                        r,
+                        "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y iptables-persistent 2>&1",
+                    )
+                    .await?;
+                } else {
+                    return Err(err);
+                }
+            }
+        } else if command_exists(r, "dnf").await {
+            res.add_step("使用 dnf 安装 iptables-services");
+            run(r, "sudo -n dnf install -y iptables-services 2>&1").await?;
+        } else if command_exists(r, "yum").await {
+            res.add_step("使用 yum 安装 iptables-services");
+            run(r, "sudo -n yum install -y iptables-services 2>&1").await?;
+        } else {
+            return Err(SecurityError::Other(
+                "未找到 apt-get / dnf / yum，无法自动安装 iptables 持久化组件；请手动安装 iptables-persistent 或 netfilter-persistent".into(),
+            ));
+        }
+        let (_, now_ready) = persist_hint(kind, r).await;
+        if !now_ready {
+            return Err(SecurityError::Other(
+                "安装命令已结束，但仍未找到 netfilter-persistent、/etc/iptables 或 /etc/sysconfig/iptables".into(),
+            ));
+        }
+        res.add_step("持久化组件安装完成");
+    }
+    let (hint, warnings) = persist_firewall(r, kind).await;
+    res.steps.push(hint);
+    res.warnings.extend(warnings);
+    res.message = "iptables 规则已持久化".to_string();
+    Ok(res)
 }
 
 /// 尽量在当前生效的防火墙上放行 TCP 端口（用于 SSH 端口变更）。

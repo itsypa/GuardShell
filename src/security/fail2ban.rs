@@ -17,6 +17,7 @@ use super::validate::{parse_target, validate_fail2ban_value, validate_jail};
 
 const FAIL2BAN_PERSIST_FILE: &str = "/etc/fail2ban/jail.d/guardshell.local";
 const FAIL2BAN_CLIENT_BIN: &str = "fail2ban-client";
+const DOCKER_ACTION_FILE: &str = "/etc/fail2ban/jail.d/guardshell-docker.local";
 
 /// 提示容器环境里 fail2ban 可能看不到宿主机日志。
 pub const DOCKER_JAILS_HINT: &str =
@@ -49,6 +50,10 @@ pub struct Fail2banStatus {
     pub whitelist: Vec<String>,
     pub whitelist_in: String,
     pub warnings: Vec<String>,
+    /// 是否检测到 Docker 转发环境（用于提供 DOCKER-USER 修复入口）。
+    pub docker: bool,
+    /// Docker 封禁动作是否已经切换到 DOCKER-USER 链。
+    pub docker_fixed: bool,
 }
 
 /// 返回 fail2ban 版本号。
@@ -242,6 +247,63 @@ fn missing_package_output(output: &str) -> bool {
 ///
 /// 已安装时只做启用与启动，方便“未运行”状态下直接恢复服务。
 /// 安装使用系统包管理器，全部命令通过 `sudo -n` 执行。
+/// 将封禁动作切换到 Docker 的 DOCKER-USER 链，使容器端口转发流量也能被拦截。
+///
+/// 写入 `/etc/fail2ban/jail.d/guardshell-docker.local`，用 `fail2ban-client -t`
+/// 校验后重启服务；校验失败会删除新文件，避免破坏现有配置。
+pub async fn fix_docker_action<R: Runner + ?Sized>(r: &R) -> Result<OpResult, SecurityError> {
+    if !command_exists(r, FAIL2BAN_CLIENT_BIN).await {
+        return Err(SecurityError::Other("远端未安装 fail2ban".into()));
+    }
+    if !fail2ban_running(r).await {
+        return Err(SecurityError::Other(
+            "fail2ban 服务未运行，请先启动 fail2ban".into(),
+        ));
+    }
+    if run(r, "sudo -n iptables -w 5 -S DOCKER-USER 2>&1")
+        .await
+        .is_err()
+    {
+        return Err(SecurityError::Other(
+            "未找到 DOCKER-USER 链，Docker 可能未运行；请确认 Docker 正在运行后重试".into(),
+        ));
+    }
+
+    let content = "[DEFAULT]\nbanaction = iptables-multiport[chain=\"DOCKER-USER\"]\nbanaction_allports = iptables-allports[chain=\"DOCKER-USER\"]\n";
+    let mut res = OpResult::new("");
+    write_file_root(r, DOCKER_ACTION_FILE, content).await?;
+
+    if let Err(err) = run(r, "sudo -n fail2ban-client -t 2>&1").await {
+        let _ = remove_file_root(r, DOCKER_ACTION_FILE).await;
+        return Err(SecurityError::Other(format!(
+            "fail2ban 配置校验失败，已回滚 DOCKER-USER 配置: {err}"
+        )));
+    }
+    res.add_step("已写入 DOCKER-USER 封禁动作配置并通过 fail2ban 校验");
+
+    if systemd_present(r).await {
+        run(r, "sudo -n systemctl restart fail2ban").await?;
+        res.add_step("已重启 fail2ban");
+    } else if command_exists(r, "service").await {
+        run(r, "sudo -n service fail2ban restart").await?;
+        res.add_step("已通过 service 重启 fail2ban");
+    } else {
+        return Err(SecurityError::Other(
+            "未找到 systemd 或 service，无法重启 fail2ban 使配置生效".into(),
+        ));
+    }
+
+    if !fail2ban_running(r).await {
+        res.add_warning("配置已写入，但 fail2ban 未确认恢复运行，请检查服务日志");
+    } else {
+        res.add_warning(
+            "DOCKER-USER 链只影响新连接；已有的 ESTABLISHED 连接不会被立即切断".to_string(),
+        );
+    }
+    res.message = "Docker 封禁动作已切换到 DOCKER-USER 链".to_string();
+    Ok(res)
+}
+
 pub async fn install_fail2ban<R: Runner + ?Sized>(r: &R) -> Result<OpResult, SecurityError> {
     let mut res = OpResult::new("");
     let already_installed = command_exists(r, FAIL2BAN_CLIENT_BIN).await;
@@ -354,10 +416,28 @@ pub async fn report_fail2ban<R: Runner + ?Sized>(r: &R) -> Result<Fail2banStatus
         );
     }
     if docker_present(r).await {
-        st.warnings.push(
-            "检测到 Docker：容器端口由 DOCKER-USER 链转发，fail2ban 的 iptables 动作可能不生效，建议改用 firewalld 或 nftables 方案"
-                .to_string(),
-        );
+        st.docker = true;
+        st.docker_fixed = run(
+            r,
+            &format!(
+                "test -e {} && echo yes || echo no",
+                shell_quote(DOCKER_ACTION_FILE)
+            ),
+        )
+        .await
+        .map(|out| out.contains("yes"))
+        .unwrap_or(false);
+        if st.docker_fixed {
+            st.warnings.push(
+                "检测到 Docker：已将封禁动作切换到 DOCKER-USER 链；如新增 jail，请确认其同样继承该动作"
+                    .to_string(),
+            );
+        } else {
+            st.warnings.push(
+                "检测到 Docker：容器端口由 DOCKER-USER 链转发，fail2ban 的 iptables 动作可能不生效；可点击“修复 Docker 封禁”把规则写入 DOCKER-USER 链，或改用 firewalld / nftables 方案"
+                    .to_string(),
+            );
+        }
     }
     Ok(st)
 }

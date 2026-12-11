@@ -137,11 +137,14 @@ cargo clippy --all-targets
 - `webui/index.html` 单页 + `static/app.js`（原生 JS，无构建步骤）+ `static/style.css`。
 - 深色主题参考 GMSSH（`D:\Program Files\GMSSH`）：深灰背景、紫色主色、卡片化布局、左侧固定导航。
 - 启动台（连接前）：左侧栏固定“服务器 / 设置 / 关于”；服务器页仿极目「我的桌面」，卡片列表 + 搜索 + 分组筛选 + 添加/编辑/删除/连接；设置与关于无需连接即可访问。添加服务器弹窗默认用户名 `root`，底部按钮为 取消 / 保存 / 连接 / 保存并连接；直接连接已有服务器时只保留 取消 / 连接。
-- 连接后：打开“服务器”标签页（列表标签保留，可随时切回）；左侧追加管理分组（主机：总览；SSH：SSH 管理/用户管理/命令终端/审计日志；防火墙：Fail2ban/防火墙；文件：文件管理），关闭标签页或断开后回到服务器列表并收起管理分组。`S.tab` 记录当前工作区，`syncShell()` 统一控制标签、连接卡与管理导航显隐。
+- 连接后：新增独立服务器标签（列表标签保留）；连接标签隐藏“服务器/设置/关于”，只显示管理分组（主机：总览；SSH：SSH 管理/用户管理/命令终端/审计日志；防火墙：Fail2ban/防火墙；文件：文件管理）；点“服务器”标签才显示工作台入口。关闭标签页或断开后回到服务器列表并收起管理分组。`S.tab` 记录当前工作区，`syncShell()` 统一控制标签、连接卡、工作台与管理导航显隐。
 - 路由：`#/servers|settings|about|dashboard|ssh|users|fail2ban|firewall|sftp|terminal|audit`；连接框为覆盖式弹窗，路由切换用 `history.replaceState` 同步 hash。
 - 服务器卡片显示名称、`user@host:port`、分组/备注、连接状态；连接弹窗复用原连接表单，添加/编辑模式可保存配置，连接成功自动保存新增配置（不保存密码）。
 - 软件设置：主题（深色/浅色/跟随系统）、密度（舒适/紧凑）、默认打开页面、指标刷新间隔（5–60 秒）、用户列表是否显示系统账号；保存到 `settings.json`，`bootstrap` 时应用。浅色主题通过 `html.theme-light` 变量覆盖实现，密度通过 `body.density-compact` 缩小卡片/表格间距。
-- 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或私钥（密钥文件 + 口令）、TOFU。
+- 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或私钥（密钥文件 + 口令）、TOFU。添加服务器弹窗默认用户名 `root`，底部为 取消/保存/连接/保存并连接；连接已有服务器时只保留 取消/连接。
+- 终端为内联提示符模式：`#term-output` 输出区 + `#term-prompt` + `#term-input`，无表单/执行按钮；回车提交，`↑/↓` 历史，`Ctrl+L` 清屏，`Ctrl+C` 清空当前输入；`bootstrap` 取 `whoami/hostname/PWD/HOME` 生成 `user@host:path$` 提示符，`cd` 通过远端 `pwd` 跟踪目录，其他命令在提示符工作目录下执行。CSS 去掉输入框 focus 边框/阴影。
+- Fail2ban Docker 修复：检测 `DOCKER-USER` 链存在时提示，`POST /api/fail2ban/docker-fix` 写入 `/etc/fail2ban/jail.d/guardshell-docker.local`（`banaction`/`banaction_allports` 指向 `DOCKER-USER`），`fail2ban-client -t` 校验失败回滚并重启服务；状态返回 `dockerFixed`，修复后按钮消失。
+- 防火墙持久化：iptables 后端检测 `netfilter-persistent`、`/etc/iptables`、`/etc/sysconfig/iptables`；缺失时返回 `persistReady=false` 并给出警告，`POST /api/firewall/persist` 自动安装 `iptables-persistent`（Debian）或 `iptables-services`（RHEL），再执行持久化保存。
 - 总览顶部主机卡（仿极目机器卡：主机名/连接/CPU/内存/存储进度条）每 8 秒刷新，页面切换时停止定时器；`navigate` 使用自增 epoch 丢弃已离开页面的延迟渲染，避免旧请求覆盖新页面。
 - 统一 `api()` 封装：自动带 CSRF、401 时提示重连、错误 toast；`withBusy` 防止重复提交；确认框/输入框用自定义 modal（不依赖 `window.confirm` 之外的原生 dialog，兼容 WebView）。
 - 桌面窗口：`tao` 创建无边框窗口（`with_decorations(false)`），`wry` 构建 WebView2；顶部 `titlebar` 通过 `-webkit-app-region: drag` 拖动，按钮经 `window.ipc.postMessage` 调用 `src/ui/mod.rs::window_action`（最小化/最大化/关闭/拖动）。构建后补回 `WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU` 保留系统缩放/吸附，并设置 `DWMWA_USE_IMMERSIVE_DARK_MODE` 与圆角。CSP 会阻止注入脚本，桌面标识由 `app.js` 检测 `window.chrome.webview` 兜底添加 `html.desktop`。显式 `with_bounds` 并在 `Resized` 时 `set_bounds`。
@@ -174,12 +177,13 @@ cargo clippy --all-targets
   - 用户管理：列表、搜索、添加用户、改密、编辑描述/组、禁用与恢复登录、删除、新建用户组全部成功；
   - SSH 登录日志读取到成功事件并正确解析用户/IP/方式/时间；
   - SFTP 列表、新建目录、上传、编辑保存、重命名、下载、删除全部成功；
-  - 终端执行 `id`、审计记录累计、断开连接正常；
+  - 终端提示符 `user@host:path$`、whoami、cd/pwd、ls 内联执行正常，输入框无 focus 边框；审计记录累计、断开连接正常；
   - 软件设置：深色/浅色、舒适/紧凑即时生效；默认页面在下次连接时生效；隐藏系统账号后用户列表从 30 行过滤到 4 行并显示“显示 4 / 共 30”；恢复默认后回到深色/舒适/总览/8 秒；
   - 桌面窗口启动、页面加载、窗口缩放后 WebView 正确铺满；
   - 启动台：左侧仅 服务器/设置/关于，添加框默认 root 且 4 个按钮，保存并连接成功生成配置；
-  - 连接后自动打开“服务器”标签页，可切回“服务器”列表、点 × 关闭并断开；关闭后管理导航收起；
-  - 无边框窗口：标题栏拖动、双击最大化/还原、右上角最小化/最大化/关闭；补 WS_THICKFRAME 后边缘可缩放；浅色主题下标题栏/标签栏同步变色。
+  - 连接后打开独立服务器标签（不显示工作台）；点“服务器”标签才显示 服务器/设置/关于，再点连接标签恢复管理导航；点 × 关闭并断开，管理导航隐藏；
+  - 无边框窗口：标题栏拖动、双击最大化/还原、右上角最小化/最大化/关闭；补 WS_THICKFRAME 后边缘可缩放；浅色主题下标题栏/标签栏同步变色；
+  - Fail2ban Docker 修复按钮写入 DOCKER-USER 动作并重启服务；防火墙 iptables 持久化安装并保存规则。
 
 ## 12. 已知限制
 

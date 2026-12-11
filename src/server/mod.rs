@@ -482,12 +482,14 @@ impl Server {
             .route("/api/fail2ban/param", post(fail2ban_param))
             .route("/api/fail2ban/whitelist", post(fail2ban_whitelist))
             .route("/api/fail2ban/install", post(fail2ban_install))
+            .route("/api/fail2ban/docker-fix", post(fail2ban_docker_fix))
             .route("/api/firewall", get(firewall_page))
             .route("/api/firewall/block", post(firewall_block))
             .route("/api/firewall/unblock", post(firewall_unblock))
             .route("/api/firewall/allow", post(firewall_allow))
             .route("/api/firewall/disallow", post(firewall_disallow))
             .route("/api/firewall/port", post(firewall_port))
+            .route("/api/firewall/persist", post(firewall_persist))
             .route("/api/terminal/run", post(terminal_run))
             .route("/api/sftp/list", get(sftp_list))
             .route("/api/sftp/view", get(sftp_view))
@@ -1518,6 +1520,43 @@ struct JailIpRequest {
     force: bool,
 }
 
+async fn fail2ban_docker_fix(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+) -> ApiResult {
+    require_csrf(&sess, &headers)?;
+    let conn = connection_for(&state, &sess).await?;
+    match security::fail2ban::fix_docker_action(&*conn).await {
+        Ok(res) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "fail2ban.docker_fix",
+                "DOCKER-USER",
+                "成功",
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "result": result_json(&res),
+                "notice": notice_from_result("success", "Docker 封禁已修复", &res),
+            })))
+        }
+        Err(err) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "fail2ban.docker_fix",
+                "DOCKER-USER",
+                &format!("失败: {err}"),
+            );
+            Err(err.into())
+        }
+    }
+}
+
 async fn fail2ban_ban(
     State(state): State<AppState>,
     Extension(sess): Extension<Arc<Session>>,
@@ -1885,6 +1924,43 @@ async fn firewall_disallow(
                 Some(&conn),
                 "firewall.disallow",
                 &ip,
+                &format!("失败: {err}"),
+            );
+            Err(err.into())
+        }
+    }
+}
+
+async fn firewall_persist(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+) -> ApiResult {
+    require_csrf(&sess, &headers)?;
+    let conn = connection_for(&state, &sess).await?;
+    match security::firewall::persist_iptables(&*conn).await {
+        Ok(res) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "firewall.persist",
+                "iptables",
+                "成功",
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "result": result_json(&res),
+                "notice": notice_from_result("success", "规则已持久化", &res),
+            })))
+        }
+        Err(err) => {
+            record(
+                &state,
+                &sess,
+                Some(&conn),
+                "firewall.persist",
+                "iptables",
                 &format!("失败: {err}"),
             );
             Err(err.into())

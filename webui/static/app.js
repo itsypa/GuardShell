@@ -46,7 +46,7 @@ const ROUTES = {
   fail2ban: { title: 'Fail2ban', sub: '封禁记录、白名单与策略参数', load: loadFail2ban },
   firewall: { title: '防火墙', sub: '封禁 / 放行规则与端口开放', load: loadFirewall },
   sftp: { title: '文件管理', sub: '远端文件浏览、上传下载与在线编辑', load: loadSftp },
-  terminal: { title: '命令终端', sub: '以登录用户身份执行单条命令', load: loadTerminal },
+  terminal: { title: '命令终端', sub: '登录用户身份的内联终端，回车执行命令', load: loadTerminal },
   audit: { title: '审计日志', sub: '最近的连接与操作记录', load: loadAudit },
 };
 
@@ -294,6 +294,9 @@ function updateConnBadge() {
 /** 同步标题栏、工作台标签与侧栏管理分组。 */
 function syncShell() {
   const onServer = S.connected && S.tab === 'server';
+  // 连接标签页只显示主机管理；服务器/设置/关于仅在“服务器”标签页显示。
+  const workbench = $('#nav-workbench');
+  if (workbench) workbench.classList.toggle('hidden', onServer);
   $('#nav-manage').classList.toggle('hidden', !onServer);
   const card = $('#conn-card');
   if (card) card.classList.toggle('hidden', !onServer);
@@ -1294,6 +1297,7 @@ async function loadFail2ban(epoch = S.epoch) {
           </div>
         </div>
         ${(st && st.warnings && st.warnings.length) ? `<div class="stack" style="margin-bottom:12px">${st.warnings.map((w) => banner('warn', '注意', w)).join('')}</div>` : ''}
+        ${st && st.docker && !st.dockerFixed ? `<div class="row" style="margin:-4px 0 12px"><button id="f2b-docker-fix" class="btn tiny">修复 Docker 封禁</button><span class="muted tiny">将封禁动作写入 DOCKER-USER 链并重启 fail2ban</span></div>` : ''}
         ${st && st.whitelistIn ? `<p class="muted tiny" style="margin-bottom:10px">白名单来源：<span class="mono">${esc(st.whitelistIn)}</span></p>` : ''}
         <div class="table-wrap">
           <table>
@@ -1374,6 +1378,22 @@ async function loadFail2ban(epoch = S.epoch) {
 
   const enable = $('#f2b-enable');
   if (enable) enable.onclick = (e) => installFail2ban(e.currentTarget);
+
+  const dockerFix = $('#f2b-docker-fix');
+  if (dockerFix) dockerFix.onclick = async (e) => {
+    if (!confirm('将把 fail2ban 的封禁动作切换到 DOCKER-USER 链并重启服务，继续吗？')) return;
+    const button = e.currentTarget;
+    busy(button, true, '修复中…');
+    try {
+      const res = await api('/api/fail2ban/docker-fix', { method: 'POST' });
+      noticeOf(res, 'Docker 封禁已修复');
+      await loadFail2ban(S.epoch);
+    } catch (err) {
+      toast('error', '修复失败', err.message);
+    } finally {
+      busy(button, false);
+    }
+  };
 
   $$('#view [data-jail-clear]').forEach((btn) => {
     btn.onclick = async () => {
@@ -1483,9 +1503,10 @@ async function loadFirewall(epoch = S.epoch) {
         <div class="card-head">
           <h3>${st ? (st.active ? pill('ok', st.kind) : pill('neutral', st.kind || '未启用')) : pill('warn', '读取失败')}
             <span class="muted tiny">${esc(st ? st.details || '' : '')}</span></h3>
-          <span class="hint">${esc(st ? st.persistHint || '' : '')}</span>
+          <span class="hint">${esc(st && st.persistReady ? st.persistHint || '' : '')}</span>
         </div>
         ${(st && st.warnings && st.warnings.length) ? `<div class="stack">${st.warnings.map((w) => banner('warn', '注意', w)).join('')}</div>` : ''}
+        ${st && st.kind === 'iptables' && st.persistReady === false ? `<div class="row" style="margin:10px 0 14px"><button id="fw-persist" class="btn primary">安装持久化并保存</button><span class="muted tiny">安装 iptables-persistent / netfilter-persistent，然后保存当前规则</span></div>` : ''}
         <div class="grid" style="margin-top:4px">
           <div class="col-12">
             <h4 style="margin-bottom:8px">封禁规则（${st ? st.blocked.length : 0}）</h4>
@@ -1546,6 +1567,22 @@ async function loadFirewall(epoch = S.epoch) {
     }
   };
 
+  const persist = $('#fw-persist');
+  if (persist) persist.onclick = async (e) => {
+    if (!confirm('将安装 iptables 持久化组件并保存当前规则，继续吗？')) return;
+    const button = e.currentTarget;
+    busy(button, true, '处理中…');
+    try {
+      const res = await api('/api/firewall/persist', { method: 'POST' });
+      noticeOf(res, 'iptables 规则已持久化');
+      await loadFirewall(S.epoch);
+    } catch (err) {
+      toast('error', '持久化失败', err.message);
+    } finally {
+      busy(button, false);
+    }
+  };
+
   $('#fw-block').onclick = (e) => {
     const ip = $('#fw-block-ip').value.trim();
     if (!ip) return toast('warn', '请填写 IP', '');
@@ -1569,6 +1606,7 @@ async function loadFirewall(epoch = S.epoch) {
     btn.onclick = () => run(btn, '/api/firewall/disallow', { ip: btn.dataset.disallow }, '取消放行');
   });
 
+  $('#top-actions').innerHTML = '';
   const refresh = document.createElement('button');
   refresh.className = 'btn ghost sm';
   refresh.textContent = '刷新';
@@ -1849,7 +1887,42 @@ async function editFile(path) {
 
 /* ---------------------------------------------------------------- 终端 */
 
-const termState = { lines: [], history: [], cursor: 0 };
+const termState = {
+  lines: [],
+  history: [],
+  cursor: 0,
+  cwd: '',
+  home: '',
+  user: '',
+  host: '',
+  busy: false,
+  ready: false,
+};
+
+function stripAnsi(text) {
+  return String(text || '').replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '');
+}
+
+function termPath() {
+  const home = termState.home;
+  const cwd = termState.cwd || '~';
+  if (!home) return cwd;
+  if (cwd === home) return '~';
+  if (cwd.startsWith(home + '/')) return '~' + cwd.slice(home.length);
+  return cwd;
+}
+
+function termPromptText() {
+  const path = termPath();
+  return `${termState.user || 'user'}@${termState.host || 'host'}:${path}${termState.user === 'root' ? '#' : '$'}`;
+}
+
+function renderTermPrompt() {
+  const el = $('#term-prompt');
+  if (!el) return;
+  const path = termPath();
+  el.innerHTML = `${esc(termState.user || 'user')}@${esc(termState.host || 'host')}:<span class="term-path">${esc(path)}</span>${termState.user === 'root' ? '#' : '$'}`;
+}
 
 async function loadTerminal(epoch = S.epoch) {
   const target = S.connection ? S.connection.target : '';
@@ -1857,73 +1930,156 @@ async function loadTerminal(epoch = S.epoch) {
   $('#view').innerHTML = `
     <div class="terminal">
       <div class="terminal-head">
-        <span>命令终端 · <span class="mono">${esc(target)}</span></span>
+        <span class="row"><span class="term-dots"><i></i><i></i><i></i></span> 命令终端 · <span class="mono">${esc(target)}</span> <span id="term-status" class="term-status">正在准备…</span></span>
         <span class="row">
-          <span class="muted tiny">单条命令 · 超时 30s · 输出上限 128 KiB</span>
+          <span class="muted tiny">回车执行 · ↑↓ 历史 · Ctrl+L 清屏</span>
           <button id="term-clear" class="btn tiny ghost">清空</button>
         </span>
       </div>
-      <pre id="term-body" class="terminal-body"></pre>
-      <form id="term-form" class="terminal-in">
-        <span class="prompt">$</span>
-        <input id="term-input" autocomplete="off" spellcheck="false" placeholder="输入命令后回车，例如：systemctl status ssh">
-        <button class="btn primary sm" id="term-run">执行</button>
-      </form>
+      <div class="term-scroll" id="term-scroll">
+        <pre id="term-output" class="term-output"></pre>
+        <div class="term-line">
+          <span id="term-prompt" class="term-prompt">user@host:~$</span>
+          <input id="term-input" class="term-input" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+        </div>
+      </div>
     </div>`;
 
-  const body = $('#term-body');
-  const render = () => {
-    body.textContent = termState.lines.join('\n');
-    body.scrollTop = body.scrollHeight;
-  };
-  if (!termState.lines.length) {
-    termState.lines.push(`GuardShell 终端 · ${target}\n提示：命令以当前登录用户身份执行；需要 root 的操作请使用 sudo。`);
-  }
-  render();
-
-  $('#term-clear').onclick = () => { termState.lines = []; render(); };
-
+  termState.lines = [];
+  termState.history = [];
+  termState.cursor = 0;
+  const output = $('#term-output');
+  const scroll = $('#term-scroll');
   const input = $('#term-input');
-  const form = $('#term-form');
-  input.focus();
-  input.onkeydown = (e) => {
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (termState.history.length) {
-        termState.cursor = Math.max(0, termState.cursor - 1);
-        input.value = termState.history[termState.cursor] || '';
+  const status = $('#term-status');
+  const render = () => {
+    output.textContent = termState.lines.join('');
+    scroll.scrollTop = scroll.scrollHeight;
+  };
+  const setStatus = (text, cls = '') => {
+    status.textContent = text;
+    status.className = 'term-status ' + cls;
+  };
+  render();
+  $('#term-clear').onclick = () => {
+    termState.lines = [];
+    render();
+    input.focus();
+  };
+
+  const exec = async (command) => api('/api/terminal/run', { method: 'POST', body: { command } });
+  const append = (text) => {
+    const clean = stripAnsi(text);
+    if (!clean) return;
+    termState.lines.push(clean.endsWith('\n') ? clean : clean + '\n');
+    if (termState.lines.length > 500) termState.lines = termState.lines.slice(-400);
+    render();
+  };
+
+  // 读取当前用户、主机名、目录，用于构造 MobaXterm/OrcaTerm 风格的提示符。
+  try {
+    const boot = await exec(`printf '%s\\n' "$(whoami)" "$(hostname -s)" "$PWD" "$HOME"`);
+    const parts = stripAnsi(boot.output || '').trim().split('\n');
+    termState.user = (parts[0] || '').trim() || 'user';
+    termState.host = (parts[1] || '').trim() || 'host';
+    termState.cwd = (parts[2] || '').trim();
+    termState.home = (parts[3] || '').trim() || termState.cwd;
+    termState.ready = true;
+    input.disabled = false;
+    renderTermPrompt();
+    setStatus('就绪', 'ok');
+    append(`GuardShell 终端 · ${target}\n提示：命令以当前登录用户身份执行；需要 root 权限请使用 sudo。\n\n`);
+    input.focus();
+  } catch (err) {
+    setStatus('初始化失败', 'bad');
+    append(`[错误] 无法读取终端环境：${err.message}\n`);
+    termState.ready = true;
+    input.disabled = false;
+    renderTermPrompt();
+  }
+
+  const runCommand = async (command) => {
+    if (termState.busy) return;
+    termState.busy = true;
+    input.disabled = true;
+    setStatus('执行中…');
+    const promptText = termPromptText();
+    termState.lines.push(`${promptText} ${command}\n`);
+    render();
+    try {
+      if (command === 'clear') {
+        termState.lines = [];
+        render();
+      } else if (command === 'cd' || command.startsWith('cd ')) {
+        const arg = command.slice(2).trim();
+        const target = arg || termState.home || '~';
+        const res = await exec(`cd ${shQuote(termState.cwd || '~')} && cd ${target} && pwd`);
+        const out = stripAnsi(res.output || '').trim();
+        if (res.failed) {
+          append(out || '[错误] 切换目录失败\n');
+        } else {
+          const lines = out.split('\n').filter(Boolean);
+          const dir = lines.length ? lines[lines.length - 1].trim() : '';
+          if (dir) termState.cwd = dir;
+          if (arg === '-') append(out + '\n');
+        }
+      } else {
+        const res = await exec(`cd ${shQuote(termState.cwd || '~')} && ${command}`);
+        const text = stripAnsi(res.output || '');
+        if (text) append(text);
+        else if (!res.failed) append('');
       }
+    } catch (err) {
+      append(`[错误] ${err.message}\n`);
+    } finally {
+      termState.busy = false;
+      input.disabled = false;
+      renderTermPrompt();
+      setStatus('就绪', 'ok');
+      input.focus();
+      scroll.scrollTop = scroll.scrollHeight;
+    }
+  };
+
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const command = input.value.trim();
+      input.value = '';
+      if (!command) {
+        termState.lines.push(`${termPromptText()} \n`);
+        render();
+        return;
+      }
+      termState.history.push(command);
+      termState.cursor = termState.history.length;
+      runCommand(command);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!termState.history.length) return;
+      termState.cursor = Math.max(0, termState.cursor - 1);
+      input.value = termState.history[termState.cursor] || '';
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
       termState.cursor = Math.min(termState.history.length, termState.cursor + 1);
       input.value = termState.history[termState.cursor] || '';
+    } else if (e.key === 'l' && e.ctrlKey) {
+      e.preventDefault();
+      termState.lines = [];
+      render();
+    } else if (e.key === 'c' && e.ctrlKey) {
+      e.preventDefault();
+      termState.lines.push(`${termPromptText()} ${input.value}^C\n`);
+      input.value = '';
+      render();
     }
   };
 
-  form.onsubmit = async (e) => {
-    e.preventDefault();
-    const command = input.value.trim();
-    if (!command) return;
-    termState.history.push(command);
-    termState.cursor = termState.history.length;
-    input.value = '';
-    termState.lines.push(`\n$ ${command}`);
-    render();
-    const btn = $('#term-run');
-    busy(btn, true, '执行中…');
-    try {
-      const res = await api('/api/terminal/run', { method: 'POST', body: { command } });
-      termState.lines.push(res.output || '');
-      if (res.truncated) termState.lines.push('（输出过长，已截断）');
-      render();
-    } catch (err) {
-      termState.lines.push(`[错误] ${err.message}`);
-      render();
-    } finally {
-      busy(btn, false);
-      input.focus();
-    }
-  };
+  scroll.onclick = () => input.focus();
+}
+
+function shQuote(text) {
+  return `'${String(text).replace(/'/g, `'\\''`)}'`;
 }
 
 /* ---------------------------------------------------------------- 审计 */
