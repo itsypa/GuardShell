@@ -41,7 +41,7 @@ internal/sshconn/
   manager.go                连接缓存、复用、空闲回收、并发互斥
   knownhosts.go             TOFU 主机密钥校验、指纹展示、known_hosts 读写
   executor.go               单连接命令执行（超时、输出合并）
-  sftp.go                   SFTP 只读目录列表与文件预览
+  sftp.go                   SFTP 目录列表、文本预览、二进制识别
 internal/security/
   runner.go                 Runner 接口与结果结构（统一 sudo 执行入口）
   sshd.go                   sshd 状态探测、配置改写、端口变更（含回滚）
@@ -50,15 +50,17 @@ internal/security/
   info.go                   主机信息汇总
   validate.go               端口 / IP / 网段 / jail / 参数白名单校验
 internal/filemgr/
-  filemgr.go                远程目录列表、二进制识别、文本预览（只读，不落盘）
+  filemgr.go                远程目录列表、符号链接识别、文本/二进制预览（只读）
+  ops.go                    上传、下载、重命名、删除、新建目录、在线保存（原子替换）
 ui/
   server.go                 HTTP 路由、会话、CSRF、Host 校验、安全响应头、审计
   handlers.go               连接、总览、SSH、fail2ban、防火墙页面
-  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单、终端执行、SFTP 浏览与预览
+  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单、终端执行、审计
+  handlers_sftp.go          SFTP 页面、预览、上传/下载/重命名/删除/新建目录/在线编辑
   store.go                  profiles.json（不保存密码）与 audit.log
   template_funcs.go         模板辅助函数
   templates/*.html          base + 8 个页面模板
-  static/style.css, app.js  样式与前端交互（确认对话框、防重复提交）
+  static/style.css, app.js  桌面式样式、时钟与前端交互（确认对话框、防重复提交）
 ```
 
 ## 4. 关键设计决策
@@ -109,6 +111,17 @@ ui/
 - 所有写操作带 `data-confirm`，由 `app.js` 弹出原生 `<dialog>` 确认；服务端不依赖前端校验。
 - 模板全部 `html/template` 自动转义；`static` 通过 `embed.FS` 打包进单文件程序。
 - `GET /{$}` 精确匹配根路径，未知路径返回 404；`/favicon.ico` 返回 204。
+- 界面采用桌面式布局（参考 GMSSH 的交互形态，未复用其代码/资源）：左侧 Dock 图标导航、窗口式卡片、顶部时钟、连接状态胶囊；未连接时显示单窗口连接页。窄屏下 Dock 转为横向图标条。
+- 导航含“服务器 / SSH 安全 / fail2ban / 防火墙 / 终端 / 文件 / 审计 / 连接配置”，当前页 Dock 高亮，未连接时全部入口指回连接页。
+
+### 4.7 文件管理（SFTP）
+
+- 只通过已建立的 SSH 连接打开 SFTP 子系统，不额外落盘、不复用系统 sftp 客户端。
+- 路径必须为绝对路径（`CleanRemotePath`：拒绝 NUL、`path.Clean`，兼容 Windows 盘符测试环境）；新建/重命名只接受单段名称，禁止 `/`、`.`、`..`，防止路径穿越。
+- 上传：`http.MaxBytesReader` 限制请求体，服务端再以 `io.LimitReader` 硬限制 100 MiB；先写同目录临时文件、保留原权限，再原子替换（优先 `posix-rename`，Windows 服务端退化为删除后重命名）；目标存在且未勾选覆盖返回明确错误。
+- 在线编辑：仅允许 ≤256 KiB 且不含 NUL 的文本；写临时文件后原子替换并保留权限；下载为流式响应并带 `Content-Disposition`。
+- 删除目录必须显式勾选“递归删除”，且拒绝删除 `/`；符号链接按链接本身处理（`Lstat`），不会递归进入。
+- 所有写操作均校验 CSRF、写入审计（`sftp.upload/download/rename/delete/mkdir/save`），并带 `data-confirm` 二次确认。
 
 ## 5. 测试与验证
 
@@ -120,7 +133,8 @@ go test ./...
 
 - `internal/security`：端口/IP/CIDR/jail/参数校验、sshd 配置改写（含 Match 块保护、幂等）、fail2ban INI 合并与状态解析、IP 列表、端口提取、规则构造。
 - `internal/sshconn`：配置归一化/校验/地址、缓存 key 不含明文密码、TOFU 首次拒绝并给出指纹、确认后写入 known_hosts 并执行命令、缓存复用、主机密钥变更拒绝、错误信息不含密码。
-- `ui`：profiles 落盘/覆盖/删除、审计日志顺序与时间、模板函数（时间、端口、是/否）、全部页面模板渲染、以及基于内置 SSH 服务器的端到端流程（首次连接指纹确认 → 连接成功 → 各功能页渲染 → 终端执行 → 审计记录，且不泄露密码）。
+- `internal/filemgr`：路径校验、真实 SFTP 服务端（内存管道）上的上传/下载/重命名/在线保存/递归删除/根目录拒绝、二进制与大文件识别、覆盖上传保留权限（Windows 跳过权限断言）。
+- `ui`：profiles 落盘/覆盖/删除、审计日志顺序与时间、模板函数（时间、端口、是/否/字节）、全部页面模板渲染、以及基于内置 SSH 服务器的端到端流程（首次连接指纹确认 → 连接成功 → 各功能页渲染 → 终端执行 → 审计记录，且不泄露密码）。
 - 集成测试 `internal/sshconn/sshserver_test.go` 内置最小 SSH 服务器（ed25519 主机密钥、密码认证、exec），无需 Docker/真实服务器即可覆盖真实 goph 连接路径。
 
 ### 5.2 已执行的手工验证（Windows，回环）
@@ -139,6 +153,7 @@ go test ./...
 
 - 真实 sshd 密码登录、TOFU 指纹确认、会话保持与总览信息；
 - 终端真实命令（uid、架构）、SFTP 目录导航/`/etc/os-release` 文本预览/`/bin/ls` 二进制识别；
+- SFTP 完整文件管理链路：新建目录 → 上传 → 列表回显 → 下载字节一致 → 在线保存 → 预览回显 → 重命名 → 删除文件 → 递归删除目录，磁盘侧逐项确认，审计记录完整；相对路径与非法路径被 400 拒绝；
 - fail2ban 真实 jail 状态、UI 封禁 203.0.113.9（`fail2ban-client` 确认）与解封（列表恢复为空）；
 - iptables 真实规则写入/移除、自锁保护（拒绝封禁 127.0.0.1）；
 - 无密钥时拒绝关闭密码登录且远端 sshd 保持 `passwordauthentication yes`；
@@ -153,7 +168,7 @@ go test ./...
 
 ## 6. 已知限制与后续工作
 
-1. **SFTP 只读**：支持目录导航、文本预览（≤64 KiB，超过 2 MiB 不读取）与二进制识别；未实现上传/下载/删除。后续可加下载与校验，上传需配额与覆盖确认。
+1. **SFTP 无进度与断点续传**：上传/下载为整文件流式传输；上传上限 100 MiB、在线编辑上限 256 KiB、预览上限 64 KiB（超过 2 MiB 不读取）。未实现 chmod/chown、符号链接跟随、目录打包下载与传输进度条；大文件建议用独立 SFTP 客户端。
 2. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
 3. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
 4. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
@@ -162,4 +177,5 @@ go test ./...
 ## 7. 变更记录
 
 - 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。
+- 2026-12-11：桌面化 UI 与文件管理增强（参考 GMSSH 交互形态）：左侧 Dock/窗口式布局/顶部时钟；SFTP 上传、下载、重命名、删除、新建目录、在线编辑（`internal/filemgr/ops.go`、`ui/handlers_sftp.go`），带大小限制、原子替换、路径穿越防护、CSRF 与审计；补单元测试并在 WSL 真实 SSH 环境走通全链路。
 - 2026-12-11：WSL2 + Ubuntu 24.04 真实环境实测；补齐 SFTP 目录导航与预览；修复 `ssh.socket` 激活模式端口切换（socket 覆盖目录、停止服务后 `/run/sshd` 缺失导致 `sshd -t` 失败）与重启逻辑，22↔2222 往返验证通过。

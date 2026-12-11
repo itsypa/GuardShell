@@ -26,6 +26,25 @@ func templateFuncs() template.FuncMap {
 		"join":    strings.Join,
 		"lower":   strings.ToLower,
 		"pathdir": path.Dir,
+		"bytesize": func(n int64) string {
+			if n < 1024 {
+				return fmt.Sprintf("%d B", n)
+			}
+			units := []string{"KiB", "MiB", "GiB", "TiB"}
+			v := float64(n)
+			unit := ""
+			for _, u := range units {
+				v /= 1024
+				unit = u
+				if v < 1024 {
+					break
+				}
+			}
+			return fmt.Sprintf("%.1f %s", v, unit)
+		},
+		"mib": func(n int64) string {
+			return fmt.Sprintf("%d MiB", n>>20)
+		},
 		"timefmt": func(v any) string {
 			switch t := v.(type) {
 			case time.Time:

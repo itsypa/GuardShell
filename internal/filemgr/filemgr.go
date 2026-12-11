@@ -136,14 +136,6 @@ func (c *Client) MkdirAll(dir string) error {
 	return nil
 }
 
-// Remove 删除文件或空目录。
-func (c *Client) Remove(p string) error {
-	if err := c.sftp.Remove(p); err != nil {
-		return fmt.Errorf("删除远端文件 %s 失败: %w", p, err)
-	}
-	return nil
-}
-
 // 预览大小限制：单次最多读取 64 KiB；超过 2 MiB 的文件不读取，只返回元信息。
 const (
 	DefaultPreviewBytes = 64 * 1024

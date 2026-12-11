@@ -133,7 +133,13 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /sftp", s.handleSFTPPage)
 	mux.HandleFunc("GET /sftp/view", s.handleSFTPView)
+	mux.HandleFunc("GET /sftp/download", s.handleSFTPDownload)
 	mux.HandleFunc("POST /sftp/test", s.handleSFTPTest)
+	mux.HandleFunc("POST /sftp/upload", s.handleSFTPUpload)
+	mux.HandleFunc("POST /sftp/rename", s.handleSFTPRename)
+	mux.HandleFunc("POST /sftp/delete", s.handleSFTPDelete)
+	mux.HandleFunc("POST /sftp/mkdir", s.handleSFTPMkdir)
+	mux.HandleFunc("POST /sftp/save", s.handleSFTPSave)
 
 	mux.HandleFunc("GET /audit", s.handleAuditPage)
 

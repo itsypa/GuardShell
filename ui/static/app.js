@@ -45,6 +45,19 @@
     }
   }, true);
 
+  // 桌面时钟：每分钟刷新一次。
+  var clock = document.getElementById('desktop-clock');
+  function tick() {
+    if (!clock) return;
+    var d = new Date();
+    var p = function (n) { return (n < 10 ? '0' : '') + n; };
+    clock.textContent = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+  if (clock) {
+    tick();
+    setInterval(tick, 30000);
+  }
+
   document.addEventListener('click', function (event) {
     var btn = event.target.closest ? event.target.closest('.flash-close') : null;
     if (!btn) return;
