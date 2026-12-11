@@ -1,0 +1,107 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>SSH 配置</h1>
+    <p class="lead">所有修改都会先备份到 <code>/etc/ssh/sshd_config.guardshell-*.bak</code>，并做 <code>sshd -t</code> 语法校验；失败自动回滚。</p>
+  </div>
+  <a class="btn btn-ghost" href="/ssh">刷新</a>
+</div>
+
+<section class="card">
+  <h2>当前状态</h2>
+  {{if .Error}}<p class="flash flash-error inline-error">{{.Error}}</p>{{end}}
+  <table class="kv">
+    <tbody>
+      <tr><th>守护进程</th><td>{{if .Status.DaemonActive}}<span class="badge ok">运行中</span>{{else}}<span class="badge bad">未运行 / 通过 socket 激活</span>{{end}}</td></tr>
+      <tr><th>Socket 激活</th><td>{{if .Status.SocketActive}}是（<code>{{.Status.Unit}}</code>）{{else}}否{{end}}</td></tr>
+      <tr><th>监听端口</th><td>{{range .Status.Ports}}<span class="chip">{{.}}</span>{{else}}<span class="muted">未知</span>{{end}}</td></tr>
+      <tr><th>配置生效来源</th><td>{{dash .Status.EffectiveFrom}}</td></tr>
+      <tr><th>密码登录</th><td>{{yesno .Status.PasswordAuthentication}}</td></tr>
+      <tr><th>公钥登录</th><td>{{yesno .Status.PubkeyAuthentication}}</td></tr>
+      <tr><th>root 登录策略</th><td><code>{{dash .Status.PermitRootLogin}}</code></td></tr>
+      <tr><th>主配置</th><td><code>{{.Status.ConfigPath}}</code></td></tr>
+      {{if .Status.Includes}}<tr><th>Include</th><td>{{range .Status.Includes}}<code>{{.}}</code> {{end}}</td></tr>{{end}}
+    </tbody>
+  </table>
+  {{if .Status.Warnings}}
+  <ul class="warnings">{{range .Status.Warnings}}<li>{{.}}</li>{{end}}</ul>
+  {{end}}
+</section>
+
+<section class="grid-2">
+  <div class="card">
+    <h2>修改 SSH 端口</h2>
+    <p class="muted">将同时更新主配置的首个全局 <code>Port</code> 与 systemd socket 单元（若启用）。修改后 SSH 服务会重启，请保持当前面板会话并在新端口验证后再关闭旧连接。</p>
+    <form method="post" action="/ssh/port" class="form" data-confirm="修改 SSH 端口会重启 SSH 服务。确定继续吗？">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="field">
+        <label for="newport">新端口（1-65535）</label>
+        <input id="newport" name="port" type="number" min="1" max="65535" required placeholder="例如 22">
+      </div>
+      <button type="submit" class="btn btn-primary">应用端口</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>认证策略</h2>
+    <div class="toggle-row">
+      <div>
+        <strong>密码登录</strong>
+        <div class="muted small">{{yesno .Status.PasswordAuthentication}} · 禁用后仅能使用密钥登录</div>
+      </div>
+      <form method="post" action="/ssh/auth" class="inline" {{if .Status.PasswordAuthentication}}data-confirm="禁用密码登录后，只有持有密钥的用户可以登录。确定继续吗？"{{end}}>
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="which" value="password">
+        {{if .Status.PasswordAuthentication}}
+        <input type="hidden" name="enable" value="false">
+        <label class="check small"><input type="checkbox" name="force"> 强制</label>
+        <button type="submit" class="btn btn-danger-ghost">禁用密码登录</button>
+        {{else}}
+        <input type="hidden" name="enable" value="true">
+        <button type="submit" class="btn btn-primary">启用密码登录</button>
+        {{end}}
+      </form>
+    </div>
+    <div class="toggle-row">
+      <div>
+        <strong>公钥登录</strong>
+        <div class="muted small">{{yesno .Status.PubkeyAuthentication}} · 禁用前请确认仍有其它可用的登录方式</div>
+      </div>
+      <form method="post" action="/ssh/auth" class="inline" data-confirm="切换公钥登录可能影响后续登录。确定继续吗？">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="which" value="pubkey">
+        {{if .Status.PubkeyAuthentication}}
+        <input type="hidden" name="enable" value="false">
+        <label class="check small"><input type="checkbox" name="force"> 强制</label>
+        <button type="submit" class="btn btn-danger-ghost">禁用公钥登录</button>
+        {{else}}
+        <input type="hidden" name="enable" value="true">
+        <button type="submit" class="btn btn-primary">启用公钥登录</button>
+        {{end}}
+      </form>
+    </div>
+    <p class="muted small">“强制”会跳过防锁死检查（例如禁用公钥前要求确认存在 authorized_keys）。请谨慎使用。</p>
+    <hr>
+    <form method="post" action="/ssh/restart" data-confirm="重启 SSH 服务会中断现有连接（本面板会重连）。确定继续吗？">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button type="submit" class="btn btn-ghost">重启 SSH 服务</button>
+    </form>
+  </div>
+</section>
+
+<section class="card">
+  <h2>备份与回滚</h2>
+  {{if .Backups}}
+  <p class="muted">恢复会先备份当前配置，再覆盖、校验并重载；任一步失败自动回滚。</p>
+  <form method="post" action="/ssh/restore" class="form-inline" data-confirm="恢复旧配置会覆盖当前 sshd 配置并重载服务。确定继续吗？">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <select name="backup" required>
+      {{range .Backups}}<option value="{{.}}">{{.}}</option>{{end}}
+    </select>
+    <button type="submit" class="btn btn-danger-ghost">恢复该备份</button>
+  </form>
+  {{else}}
+  <p class="muted">暂无 GuardShell 备份。首次修改 SSH 配置时会自动生成。</p>
+  {{end}}
+</section>
+{{end}}

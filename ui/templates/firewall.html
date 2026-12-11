@@ -1,0 +1,111 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>防火墙</h1>
+    <p class="lead">按 firewalld → ufw → iptables 顺序自动探测。面板创建的规则带 <code>GuardShell</code> 注释，避免误删他人规则。</p>
+  </div>
+  <a class="btn btn-ghost" href="/firewall">刷新</a>
+</div>
+
+{{if .Error}}
+<section class="flash flash-error" role="alert"><div class="flash-head"><strong>状态读取失败</strong></div><p class="flash-msg">{{.Error}}</p></section>
+{{end}}
+
+<section class="card">
+  <h2>状态</h2>
+  <table class="kv">
+    <tbody>
+      <tr><th>防火墙类型</th><td><span class="badge {{if eq .Status.Kind "none"}}bad{{else}}info{{end}}">{{.Status.Kind}}</span></td></tr>
+      <tr><th>运行状态</th><td>{{if .Status.Active}}<span class="badge ok">已启用</span>{{else}}<span class="badge warn">未启用</span>{{end}}</td></tr>
+      <tr><th>说明</th><td>{{dash .Status.Details}}</td></tr>
+      <tr><th>持久化</th><td>{{dash .Status.PersistHint}}</td></tr>
+    </tbody>
+  </table>
+  {{if .Status.Warnings}}
+  <ul class="warnings">{{range .Status.Warnings}}<li>{{.}}</li>{{end}}</ul>
+  {{end}}
+</section>
+
+<section class="grid-2">
+  <div class="card">
+    <h2>封禁 IP</h2>
+    <form method="post" action="/firewall/block" class="form" data-confirm="确定要封禁该 IP 吗？">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="field">
+        <label for="block-ip">IP / CIDR</label>
+        <input id="block-ip" name="ip" type="text" required placeholder="203.0.113.9 或 203.0.113.0/24">
+      </div>
+      <label class="check"><input type="checkbox" name="force"> <span>强制封禁（跳过自锁与白名单保护）</span></label>
+      <button type="submit" class="btn btn-primary">加入黑名单</button>
+    </form>
+    <p class="muted small">默认拒绝封禁当前 SSH 会话来源 IP；已加入白名单的地址需先取消放行。</p>
+  </div>
+
+  <div class="card">
+    <h2>放行 IP</h2>
+    <form method="post" action="/firewall/allow" class="form" data-confirm="确定将该 IP 加入白名单吗？">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <div class="field">
+        <label for="allow-ip">IP / CIDR</label>
+        <input id="allow-ip" name="ip" type="text" required placeholder="10.0.0.0/8">
+      </div>
+      <button type="submit" class="btn btn-primary">加入白名单</button>
+    </form>
+    <p class="muted small">firewalld 使用 trusted 区域，ufw 使用 allow 规则，iptables 使用 ACCEPT 规则。</p>
+  </div>
+</section>
+
+<section class="grid-2">
+  <div class="card">
+    <h2>黑名单规则 <span class="muted small">（{{len .Status.Blocked}}）</span></h2>
+    {{if .Status.Blocked}}
+    <table class="table">
+      <thead><tr><th>目标</th><th>来源</th><th class="right">操作</th></tr></thead>
+      <tbody>
+        {{range .Status.Blocked}}
+        <tr>
+          <td><code>{{.Target}}</code></td>
+          <td class="muted small">{{dash .Source}}</td>
+          <td class="right">
+            <form method="post" action="/firewall/unblock" class="inline">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="ip" value="{{.IP}}">
+              <button type="submit" class="btn btn-sm btn-ghost">解除</button>
+            </form>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <p class="muted">当前没有 GuardShell 创建的黑名单规则。</p>
+    {{end}}
+  </div>
+
+  <div class="card">
+    <h2>白名单规则 <span class="muted small">（{{len .Status.Allowed}}）</span></h2>
+    {{if .Status.Allowed}}
+    <table class="table">
+      <thead><tr><th>目标</th><th>来源</th><th class="right">操作</th></tr></thead>
+      <tbody>
+        {{range .Status.Allowed}}
+        <tr>
+          <td><code>{{.Target}}</code></td>
+          <td class="muted small">{{dash .Source}}</td>
+          <td class="right">
+            <form method="post" action="/firewall/disallow" class="inline">
+              <input type="hidden" name="csrf" value="{{$.CSRF}}">
+              <input type="hidden" name="ip" value="{{.IP}}">
+              <button type="submit" class="btn btn-sm btn-ghost">取消放行</button>
+            </form>
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{else}}
+    <p class="muted">当前没有 GuardShell 创建的白名单规则。</p>
+    {{end}}
+  </div>
+</section>
+{{end}}

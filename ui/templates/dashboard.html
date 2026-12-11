@@ -1,0 +1,96 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>总览</h1>
+    <p class="lead">当前连接 <code>{{.ConnLabel}}</code> 的实时状态。数据来自一次 SSH 会话内的并发采集。</p>
+  </div>
+  <div class="row-actions">
+    <a class="btn btn-ghost" href="/dashboard">刷新</a>
+  </div>
+</div>
+
+{{if .Errors}}
+<section class="flash flash-error" role="alert">
+  <div class="flash-head"><strong>部分数据采集失败</strong></div>
+  <ul class="warnings">{{range .Errors}}<li>{{.}}</li>{{end}}</ul>
+</section>
+{{end}}
+
+<section class="stat-grid">
+  <div class="card stat">
+    <div class="stat-label">主机</div>
+    <div class="stat-value">{{dash .Info.Hostname}}</div>
+    <div class="stat-meta">{{dash .Info.OS}}</div>
+    <div class="stat-meta muted">{{dash .Info.Kernel}}</div>
+    <div class="stat-meta muted">运行 {{dash .Info.Uptime}}</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-label">SSH 服务</div>
+    <div class="stat-value">
+      {{if .SSH.DaemonActive}}<span class="badge ok">运行中</span>{{else}}<span class="badge bad">未运行</span>{{end}}
+      {{if .SSH.SocketActive}}<span class="badge info">socket 激活</span>{{end}}
+    </div>
+    <div class="stat-meta">
+      端口
+      {{range .SSH.Ports}}<span class="chip">{{.}}</span>{{else}}<span class="muted">未知</span>{{end}}
+    </div>
+    <div class="stat-meta">密码登录 {{yesno .SSH.PasswordAuthentication}} · 公钥登录 {{yesno .SSH.PubkeyAuthentication}}</div>
+    <div class="stat-meta muted">root 登录: {{dash .SSH.PermitRootLogin}}</div>
+  </div>
+  <div class="card stat">
+    <div class="stat-label">Fail2ban</div>
+    <div class="stat-value">
+      {{if not .F2B.Installed}}<span class="badge bad">未安装</span>
+      {{else if .F2B.Running}}<span class="badge ok">运行中</span>
+      {{else}}<span class="badge bad">未运行</span>{{end}}
+    </div>
+    <div class="stat-meta">{{if .F2B.Version}}v{{.F2B.Version}}{{else}}版本未知{{end}} · {{len .F2B.Jails}} 个 jail</div>
+    <div class="stat-meta">
+      {{range .F2B.Jails}}<span class="chip">{{.Jail}}: {{.CurrentlyBanned}}</span>{{else}}<span class="muted">暂无 jail</span>{{end}}
+    </div>
+  </div>
+  <div class="card stat">
+    <div class="stat-label">防火墙</div>
+    <div class="stat-value">
+      {{if eq .FW.Kind "none"}}<span class="badge bad">未检测到</span>
+      {{else if .FW.Active}}<span class="badge ok">{{.FW.Kind}}</span>
+      {{else}}<span class="badge warn">{{.FW.Kind}} 未激活</span>{{end}}
+    </div>
+    <div class="stat-meta">封禁规则 {{len .FW.Blocked}} 条 · 白名单 {{len .FW.Allowed}} 条</div>
+    <div class="stat-meta muted">{{dash .FW.PersistHint}}</div>
+  </div>
+</section>
+
+{{if or .SSH.Warnings .F2B.Warnings .FW.Warnings}}
+<section class="card">
+  <h2>注意事项</h2>
+  <ul class="warnings">
+    {{range .SSH.Warnings}}<li>{{.}}</li>{{end}}
+    {{range .F2B.Warnings}}<li>{{.}}</li>{{end}}
+    {{range .FW.Warnings}}<li>{{.}}</li>{{end}}
+  </ul>
+</section>
+{{end}}
+
+<section class="card">
+  <h2>快捷操作</h2>
+  <div class="quick-links">
+    <a class="quick" href="/ssh">
+      <strong>SSH 加固</strong>
+      <span>改端口、密码/公钥登录、回滚备份</span>
+    </a>
+    <a class="quick" href="/fail2ban">
+      <strong>封禁来源 IP</strong>
+      <span>查看 jail、手动封禁/解封、调整参数</span>
+    </a>
+    <a class="quick" href="/firewall">
+      <strong>防火墙规则</strong>
+      <span>IP 黑/白名单，防自锁保护</span>
+    </a>
+    <a class="quick" href="/audit">
+      <strong>审计日志</strong>
+      <span>查看本机记录的所有修改操作</span>
+    </a>
+  </div>
+</section>
+{{end}}

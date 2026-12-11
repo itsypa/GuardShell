@@ -1,0 +1,82 @@
+{{define "base"}}<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{{.Title}} · GuardShell</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body data-page="{{.Active}}">
+  <header class="topbar">
+    <a class="brand" href="{{if .ConnLabel}}/dashboard{{else}}/{{end}}">
+      <span class="brand-mark">GS</span>
+      <span class="brand-name">GuardShell</span>
+      <span class="brand-ver">v{{.Version}}</span>
+    </a>
+    {{if .ConnLabel}}
+    <div class="topbar-right">
+      <span class="conn-pill" title="当前 SSH 连接"><span class="dot online"></span>{{.ConnLabel}}</span>
+      <form method="post" action="/disconnect" class="inline">
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <button type="submit" class="btn btn-ghost btn-sm">断开连接</button>
+      </form>
+    </div>
+    {{end}}
+  </header>
+
+  {{if .ConnLabel}}
+  <nav class="sidenav" aria-label="主导航">
+    <a href="/dashboard" class="{{if eq .Active "dashboard"}}active{{end}}">总览</a>
+    <a href="/ssh" class="{{if eq .Active "ssh"}}active{{end}}">SSH 配置</a>
+    <a href="/fail2ban" class="{{if eq .Active "fail2ban"}}active{{end}}">Fail2ban</a>
+    <a href="/firewall" class="{{if eq .Active "firewall"}}active{{end}}">防火墙</a>
+    <a href="/terminal" class="{{if eq .Active "terminal"}}active{{end}}">命令终端</a>
+    <a href="/sftp" class="{{if eq .Active "sftp"}}active{{end}}">SFTP</a>
+    <a href="/audit" class="{{if eq .Active "audit"}}active{{end}}">审计日志</a>
+  </nav>
+  {{end}}
+
+  <main class="shell">
+    {{range .Flashes}}
+    <section class="flash flash-{{.Kind}}" role="status">
+      <div class="flash-head">
+        <strong>{{.Title}}</strong>
+        <button type="button" class="flash-close" aria-label="关闭">×</button>
+      </div>
+      {{if .Message}}<p class="flash-msg">{{.Message}}</p>{{end}}
+      {{if .Steps}}
+      <ol class="steps">
+        {{range .Steps}}<li>{{.}}</li>{{end}}
+      </ol>
+      {{end}}
+      {{if .Warnings}}
+      <ul class="warnings">
+        {{range .Warnings}}<li>{{.}}</li>{{end}}
+      </ul>
+      {{end}}
+    </section>
+    {{end}}
+
+    {{template "content" .}}
+  </main>
+
+  <footer class="footer">
+    <span>GuardShell v{{.Version}} · 本地 SSH 安全运维面板</span>
+    <span class="muted">连接凭据仅保存在本机内存中 · 已知主机: {{.KnownHostsPath}}</span>
+  </footer>
+
+  <dialog id="confirm-dialog" class="modal">
+    <form method="dialog" class="modal-body">
+      <h3 id="confirm-title">确认操作</h3>
+      <p id="confirm-text">确定要执行该操作吗？</p>
+      <div class="modal-actions">
+        <button value="cancel" class="btn btn-ghost" formnovalidate>取消</button>
+        <button value="ok" class="btn btn-danger" formnovalidate>确认执行</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
+{{end}}

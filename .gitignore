@@ -1,0 +1,15 @@
+# 构建产物
+/guardshell.exe
+/dist/
+*.exe
+
+# 本地测试与运行产物
+/.gstest/
+*.log
+*.tmp
+
+# 编辑器/系统
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

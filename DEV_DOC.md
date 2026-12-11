@@ -1,0 +1,154 @@
+# GuardShell 开发说明（DEV_DOC）
+
+本文档记录 GuardShell 的实现结构、关键设计决策、验证方式与已知限制，面向后续维护者。
+
+## 1. 项目定位
+
+GuardShell 是运行在**本机（Windows / macOS / Linux 桌面）**的 SSH 安全运维面板：
+本机浏览器提供界面，所有安全操作通过 SSH 在**目标 Linux 服务器**上执行。
+目标机不需要安装 Agent，也不额外开放端口。
+
+## 2. 运行与构建
+
+```bash
+# 直接运行（自动打开浏览器）
+go run .
+go run . -addr 127.0.0.1:8899
+
+# 构建（版本号通过 ldflags 注入）
+go build -ldflags "-X main.version=1.0.0" -o guardshell.exe .
+```
+
+命令行参数：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-addr` | `127.0.0.1:8787` | 监听地址，默认仅本机 |
+| `-known-hosts` | 用户配置目录 `guardshell/known_hosts` | 主机指纹文件 |
+| `-profiles` / `-audit` | 用户配置目录 | 连接配置 / 审计日志 |
+| `-timeout` | `30s` | 单条远端命令超时 |
+| `-idle-timeout` | `12h` | 缓存 SSH 连接的空闲回收时间 |
+| `-no-browser` | `false` | 不自动打开浏览器 |
+| `-allow-remote` | `false` | 允许监听非回环地址（默认拒绝） |
+| `-version` | — | 打印版本后退出 |
+
+## 3. 目录结构与职责
+
+```
+main.go                     入口：参数解析、监听、优雅退出、打开浏览器
+internal/sshconn/
+  client.go                 Config 校验/归一化、goph 客户端构造
+  manager.go                连接缓存、复用、空闲回收、并发互斥
+  knownhosts.go             TOFU 主机密钥校验、指纹展示、known_hosts 读写
+  executor.go               单连接命令执行（超时、输出合并）
+  sftp.go                   SFTP 只读列表
+internal/security/
+  runner.go                 Runner 接口与结果结构（统一 sudo 执行入口）
+  sshd.go                   sshd 状态探测、配置改写、端口变更（含回滚）
+  fail2ban.go               fail2ban 状态、封禁/解封、白名单、参数（改后验证）
+  firewall.go               firewalld → ufw → iptables 适配、封禁/放行
+  info.go                   主机信息汇总
+  validate.go               端口 / IP / 网段 / jail / 参数白名单校验
+internal/filemgr/
+  filemgr.go                远程文件列表与大小统计（只读）
+ui/
+  server.go                 HTTP 路由、会话、CSRF、Host 校验、安全响应头、审计
+  handlers.go               连接、总览、SSH、fail2ban、防火墙页面
+  handlers_security.go      端口/认证/重启/恢复、封禁/放行、参数/白名单
+  handlers_terminal.go      终端命令执行
+  handlers_sftp.go          SFTP 列表
+  store.go                  profiles.json（不保存密码）与 audit.log
+  template_funcs.go         模板辅助函数
+  templates/*.html          base + 7 个页面模板
+  static/style.css, app.js  样式与前端交互（确认对话框、防重复提交）
+```
+
+## 4. 关键设计决策
+
+### 4.1 安全边界
+
+- **只监听回环地址**：`-addr` 非回环且未指定 `-allow-remote` 时直接拒绝启动。
+- **会话 Cookie**：`HttpOnly`、`SameSite=Lax`、内存态会话、30 分钟 TTL。
+- **CSRF**：所有 POST 表单携带会话级 token，`subtle.ConstantTimeCompare` 比较；失败只回闪提示、不执行动作。
+- **Host 校验**：拒绝非 `localhost` / `127.0.0.1` / `[::1]` 的 Host 头（防 DNS 重绑定）。
+- **输入白名单**：端口、IP/CIDR、jail 名、fail2ban 参数名与取值全部在进入 shell 前校验；命令拼接使用 `sh -c '...'` 单引号包裹 + 单引号转义。
+- **sudo -n**：从不交互式提权；无免密 sudo 时给出明确提示（`SudoReason`）。
+- **不落盘/不记录敏感信息**：密码与私钥口令只存在内存；`profiles.json` 只存 host/port/user/keyPath；审计日志只记动作、目标、结果。
+- **写文件不 echo 密码**：远端配置写入使用 base64 + `tee`，避免密码/内容出现在进程参数与 shell 历史。
+
+### 4.2 SSH 连接与主机指纹（TOFU）
+
+- 首次连接返回 `UnknownHostKeyError`，UI 展示 `SHA256` 指纹与密钥类型，用户确认后以 `TrustNewHostKey=true` 重试，指纹写入独立的 `known_hosts`（不与系统 `~/.ssh/known_hosts` 混用）。
+- 已保存指纹与远端不一致时返回 `HostKeyMismatchError` 并**拒绝连接**，不做自动覆盖。
+- 连接按 `host+port+user+keypath+密码摘要+known_hosts` 缓存；空闲超时由后台协程回收。
+- 注意：`Manager.Connect` 必须**先套用 `ManagerOptions.KnownHostsPath` 再归一化**，否则 `Config.Normalized()` 会先填默认路径，导致注入的 known_hosts 失效（已由测试覆盖）。
+
+### 4.3 sshd 配置修改
+
+- `sshd` 对多数指令采用**首次出现生效**；改写时只改 Match 之前的首个全局指令，重复项注释为 `# GuardShell: 已注释重复的 ...`。
+- 修改前把原文件备份到 `/etc/ssh/guard_shell_backups/`（时间戳命名），`sshd -t` 失败自动恢复。
+- 改后执行 `sshd -T` 复核生效值；与期望不符则回滚并报错。
+- 兼容 `ssh.service` 与 `ssh.socket`：socket 激活时提示“重启后已有会话会保留”，并检查监听端口。
+- 端口变更顺序：校验新端口未被占用（`ss -tln`）→ 防火墙放行新端口（尽力而为）→ 写配置 → `sshd -t` → 重启/`daemon-reload` → 检查监听；**失败自动回滚配置**。关闭密码登录时提示保留当前会话并用密钥新开会话验证。
+
+### 4.4 fail2ban
+
+- 只允许 `maxretry` / `bantime` / `findtime` 三个参数，值经正则校验（支持 `600`、`1h`、`-1`）。
+- 参数写入 `jail.local` 的对应节（`mergeINISection` 保留注释与其他节），节不存在则追加；随后 `fail2ban-client reload` 并**回读参数**验证，不符则还原。
+- 白名单按 jail 的 `ignoreip` 汇总展示；新增前若检测到 CIDR 包含 SSH 客户端所在 IP，需在表单勾选 `force` 确认。
+- 封禁/解封调用 `fail2ban-client set <jail> banip/unbanip`；对“已在封禁列表”的重复操作视为幂等成功。
+
+### 4.5 防火墙
+
+- 按 `firewalld → ufw → iptables` 探测，只操作单一后端；所有规则变更后 `--permanent` 或持久化提示。
+- 封禁前检查目标是否包含当前 SSH 客户端 IP，命中则要求 `force`（默认拒绝，避免自锁）。
+- 重复封禁/放行按幂等处理；未安装防火墙时返回明确的安装提示，而不是静默失败。
+
+### 4.6 页面与交互
+
+- 未连接时只显示“连接页”，所有操作页 303 跳回首页；审计页为只读，可直接访问。
+- 所有写操作带 `data-confirm`，由 `app.js` 弹出原生 `<dialog>` 确认；服务端不依赖前端校验。
+- 模板全部 `html/template` 自动转义；`static` 通过 `embed.FS` 打包进单文件程序。
+- `GET /{$}` 精确匹配根路径，未知路径返回 404；`/favicon.ico` 返回 204。
+
+## 5. 测试与验证
+
+### 5.1 自动化测试
+
+```bash
+go test ./...
+```
+
+- `internal/security`：端口/IP/CIDR/jail/参数校验、sshd 配置改写（含 Match 块保护、幂等）、fail2ban INI 合并与状态解析、IP 列表、端口提取、规则构造。
+- `internal/sshconn`：配置归一化/校验/地址、缓存 key 不含明文密码、TOFU 首次拒绝并给出指纹、确认后写入 known_hosts 并执行命令、缓存复用、主机密钥变更拒绝、错误信息不含密码。
+- `ui`：profiles 落盘/覆盖/删除、审计日志顺序与时间、模板函数（时间、端口、是/否）。
+- 集成测试 `internal/sshconn/sshserver_test.go` 内置最小 SSH 服务器（ed25519 主机密钥、密码认证、exec），无需 Docker/真实服务器即可覆盖真实 goph 连接路径。
+
+### 5.2 已执行的手工验证（Windows，回环）
+
+- `GET /` 200、`/static/style.css|app.js` 200、未知路径 404、`/favicon.ico` 204。
+- 无会话 POST 被 CSRF 拦截（303 + 提示，审计无记录）；带 token 的连接失败会展示错误并写入审计。
+- 未连接访问 `/dashboard`、`/ssh`、`/fail2ban`、`/firewall`、`/terminal`、`/sftp` 均 303 回首页。
+- 保存连接配置后首页正确回显；审计日志不包含密码明文。
+- `go build ./...`、`go vet ./...`、`gofmt -l` 均通过。
+
+### 5.3 未在此环境验证的部分
+
+本机没有 root Linux、Docker 或 sshd，以下路径只做了代码级校验，需要在真实 Ubuntu/CentOS 服务器上复验：
+
+- 非 root 且无 sudo、SSH 端口非 22、只允许密钥登录的真实环境；
+- firewalld/ufw/iptables 的实际封禁与放行、fail2ban 实际封禁/解封与白名单；
+- 修改 sshd 端口/重启服务/恢复备份、密码登录关闭后的真实连通性；
+- Docker 容器内 iptables 由宿主机管理时的提示是否足够醒目。
+
+## 6. 已知限制与后续工作
+
+1. **SFTP 仅只读列表**：未实现上传/下载/删除；后续可加下载与校验，上传需配额与覆盖确认。
+2. **终端为命令执行器**：不是完整 PTY 交互终端；适合执行单条诊断命令。
+3. **fail2ban 白名单**目前按各 jail 汇总展示，写回时写入 `jail.local` 的 `[DEFAULT] ignoreip`；如需按 jail 独立维护可扩展。
+4. **Windows 不支持 SSH 服务端**，因此“本机自测”场景需在 Linux 虚拟机或容器中进行。
+5. 多用户/多会话并发操作同一台服务器时，配置备份与回滚按单次操作隔离，未做跨会话锁；生产使用建议同一时间只开一个面板会话。
+
+## 7. 变更记录
+
+- 2026-12-11：完成 README 全部功能（连接/TOFU、总览、SSH 安全、fail2ban、防火墙、终端、SFTP 只读、审计、连接配置），补单元与集成测试、构建脚本与文档。

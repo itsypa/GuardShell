@@ -1,0 +1,36 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>SFTP 文件预览</h1>
+    <p class="lead">SFTP 作为预留能力：当前版本仅支持建立 SFTP 会话与只读浏览目录，上传/下载/编辑尚未开放。</p>
+  </div>
+</div>
+
+<section class="card">
+  <div class="row-actions">
+    <form method="post" action="/sftp/test" class="inline">
+      <input type="hidden" name="csrf" value="{{.CSRF}}">
+      <button type="submit" class="btn btn-primary">测试 SFTP 会话</button>
+    </form>
+  </div>
+  {{if .Error}}<p class="flash flash-error inline-error">{{.Error}}</p>{{end}}
+  {{if .OK}}
+  <p class="muted">当前目录：<code>{{.Cwd}}</code></p>
+  <table class="table">
+    <thead><tr><th>名称</th><th class="right">大小</th><th>权限</th><th>修改时间</th></tr></thead>
+    <tbody>
+      {{range .Entries}}
+      <tr>
+        <td>{{if .IsDir}}<span class="folder">📁</span> {{.Name}}/{{else}}{{.Name}}{{end}}</td>
+        <td class="right">{{if .IsDir}}—{{else}}{{.Size}}{{end}}</td>
+        <td><code>{{.Mode}}</code></td>
+        <td class="muted small">{{timefmt .ModTime}}</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+  {{else if not .Error}}
+  <p class="muted">点击“测试 SFTP 会话”验证连接并列出主目录内容。</p>
+  {{end}}
+</section>
+{{end}}
