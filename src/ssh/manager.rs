@@ -100,6 +100,21 @@ impl Manager {
         }
     }
 
+    /// 按连接参数查已缓存且仍存活的连接（用于启动台卡片状态与指标）。
+    pub async fn cached(&self, cfg: &ConnectConfig) -> Option<Arc<Connection>> {
+        let key = cfg.cache_key(&self.opts.known_hosts_path.to_string_lossy());
+        let conn = ({
+            let map = self.connections.lock().await;
+            map.get(&key).cloned()
+        })?;
+        if conn.is_alive().await {
+            conn.touch();
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
     pub async fn get(&self, conn_id: &str) -> Option<Arc<Connection>> {
         self.connections
             .lock()

@@ -1,8 +1,10 @@
 //! 本地持久化：连接配置（profiles.json）、软件设置（settings.json）与审计日志
 //! （audit.log，JSON Lines）。
 
+pub mod secrets;
 pub mod settings;
 
+pub use secrets::{SecretEntry, SecretStore};
 pub use settings::{AppSettings, SettingsStore};
 
 use std::fs;
@@ -24,7 +26,7 @@ pub fn default_config_dir() -> Result<PathBuf, AppError> {
     Ok(dir)
 }
 
-fn restrict(path: &Path, dir: bool) {
+pub(crate) fn restrict(path: &Path, dir: bool) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -38,7 +40,11 @@ fn restrict(path: &Path, dir: bool) {
     let _ = (path, dir);
 }
 
-/// 保存的连接配置。出于安全考虑，不保存密码与私钥口令。
+fn default_auth_method() -> String {
+    "password".to_string()
+}
+
+/// 保存的连接配置。密码与私钥口令存放在同目录的 `secrets.json`。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDescriptor {
@@ -49,6 +55,9 @@ pub struct ProfileDescriptor {
     pub user: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_path: Option<String>,
+    /// `password` 或 `key`。旧配置缺省为 password。
+    #[serde(default = "default_auth_method")]
+    pub auth_method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +253,7 @@ mod tests {
                 port: 22,
                 user: "root".into(),
                 key_path: Some("C:/keys/id_ed25519".into()),
+                auth_method: "key".into(),
                 group: Some("prod".into()),
                 remark: Some("测试".into()),
             })

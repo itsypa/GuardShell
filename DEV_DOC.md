@@ -59,6 +59,7 @@ cargo clippy --all-targets
 | `src/filemgr/mod.rs` | `internal/filemgr` | SFTP 列表/读写/上传下载/重命名/删除/路径清洗 |
 | `src/store/mod.rs` | `internal/store` | 配置持久化（0600 原子写）、审计 JSONL |
 | `src/store/settings.rs` | 新增 | 软件设置（主题/密度/默认页/指标间隔/系统账号显示）持久化与校验 |
+| `src/store/secrets.rs` | 新增 | 服务器凭据（密码/私钥文本/口令）独立持久化，0600 原子写 |
 | `src/server/mod.rs` | `internal/server` | Axum 路由、会话/CSRF/Host 校验、安全头、静态资源 |
 | `src/ui/mod.rs` | `desktop_*.go` | wry + tao 桌面窗口 |
 | `src/webui/mod.rs` | `ui/embed.go` | `include_dir!` 内嵌 `webui/` |
@@ -66,7 +67,7 @@ cargo clippy --all-targets
 
 ## 4. HTTP 层与安全模型
 
-- 路由全部集中在 `src/server/mod.rs`（`/api/bootstrap`、`/api/connect`、`/api/connect/trust`、`/api/disconnect`、profiles、settings、settings/reset、dashboard、metrics、ssh、ssh/logins、users、users/{add,password,login,update,delete,group}、fail2ban、fail2ban/install、firewall、terminal、sftp、audit）。
+- 路由全部集中在 `src/server/mod.rs`（`/api/bootstrap`、`/api/connect`、`/api/connect/trust`、`/api/disconnect`、servers、profiles、settings、settings/reset、dashboard、metrics、ssh、ssh/logins、users、users/{add,password,login,update,delete,group}、fail2ban、fail2ban/install、firewall、terminal、sftp、audit）。
 - `bootstrap` 同时返回 `settings` 与 `paths`（profiles/audit/settings/knownHosts），连接页之前即可应用主题、密度与默认页面。
 - 中间件顺序：Host 校验 → 安全响应头 → 会话 Cookie → 请求体上限。
 - 会话：内存 `SessionStore`，随机 32 字节 sid 与 CSRF token，空闲 TTL 默认 12 小时；Cookie `HttpOnly; SameSite=Strict; Path=/`，HTTPS 场景可加 `Secure`。
@@ -139,9 +140,9 @@ cargo clippy --all-targets
 - 启动台（连接前）：左侧栏固定“服务器 / 设置 / 关于”；服务器页仿极目「我的桌面」，卡片列表 + 搜索 + 分组筛选 + 添加/编辑/删除/连接；设置与关于无需连接即可访问。添加服务器弹窗默认用户名 `root`，底部按钮为 取消 / 保存 / 连接 / 保存并连接；直接连接已有服务器时只保留 取消 / 连接。
 - 连接后：新增独立服务器标签（列表标签保留）；连接标签隐藏“服务器/设置/关于”，只显示管理分组（主机：总览；SSH：SSH 管理/用户管理/命令终端/审计日志；防火墙：Fail2ban/防火墙；文件：文件管理）；点“服务器”标签才显示工作台入口。关闭标签页或断开后回到服务器列表并收起管理分组。`S.tab` 记录当前工作区，`syncShell()` 统一控制标签、连接卡、工作台与管理导航显隐。
 - 路由：`#/servers|settings|about|dashboard|ssh|users|fail2ban|firewall|sftp|terminal|audit`；连接框为覆盖式弹窗，路由切换用 `history.replaceState` 同步 hash。
-- 服务器卡片显示名称、`user@host:port`、分组/备注、连接状态；连接弹窗复用原连接表单，添加/编辑模式可保存配置，连接成功自动保存新增配置（不保存密码）。
+- 服务器卡片显示名称、`user@host:port`、分组/备注、连接状态、密钥标记与 CPU/内存/存储指标；已保存凭据的主机在启动时由后端 `spawn_auto_connect` 自动连接，前端每 10 秒刷新 `/api/servers`。连接弹窗复用原连接表单；添加/编辑模式可保存凭据，保存并连接会先持久化再连接。点“管理”会激活已有会话并打开连接标签，不重复弹窗。
 - 软件设置：主题（深色/浅色/跟随系统）、密度（舒适/紧凑）、默认打开页面、指标刷新间隔（5–60 秒）、用户列表是否显示系统账号；保存到 `settings.json`，`bootstrap` 时应用。浅色主题通过 `html.theme-light` 变量覆盖实现，密度通过 `body.density-compact` 缩小卡片/表格间距。
-- 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或私钥（密钥文件 + 口令）、TOFU。添加服务器弹窗默认用户名 `root`，底部为 取消/保存/连接/保存并连接；连接已有服务器时只保留 取消/连接。
+- 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或密钥（密钥文本 + 口令）、TOFU。密钥方式下可粘贴 OpenSSH/PEM 文本，也可“上传密钥文件”读取进 textarea；保存时将 password/keyText/passphrase 写入 `secrets.json`。已有凭据时点“连接”不发弹窗，直接带 `profileName` 复用凭据。添加服务器弹窗默认用户名 `root`，底部为 取消/保存/连接/保存并连接；连接已有服务器时只保留 取消/连接。
 - 终端为内联提示符模式：`#term-output` 输出区 + `#term-prompt` + `#term-input`，无表单/执行按钮；回车提交，`↑/↓` 历史，`Ctrl+L` 清屏，`Ctrl+C` 清空当前输入；`bootstrap` 取 `whoami/hostname/PWD/HOME` 生成 `user@host:path$` 提示符，`cd` 通过远端 `pwd` 跟踪目录，其他命令在提示符工作目录下执行。CSS 去掉输入框 focus 边框/阴影。
 - Fail2ban Docker 修复：检测 `DOCKER-USER` 链存在时提示，`POST /api/fail2ban/docker-fix` 写入 `/etc/fail2ban/jail.d/guardshell-docker.local`（`banaction`/`banaction_allports` 指向 `DOCKER-USER`），`fail2ban-client -t` 校验失败回滚并重启服务；状态返回 `dockerFixed`，修复后按钮消失。
 - 防火墙持久化：iptables 后端检测 `netfilter-persistent`、`/etc/iptables`、`/etc/sysconfig/iptables`；缺失时返回 `persistReady=false` 并给出警告，`POST /api/firewall/persist` 自动安装 `iptables-persistent`（Debian）或 `iptables-services`（RHEL），再执行持久化保存。
@@ -168,7 +169,7 @@ cargo clippy --all-targets
 
 ## 11. 验证记录
 
-- `cargo test`：63 个单元测试通过（路径清洗、大小格式化、校验、sshd 指令/备份/回滚、fail2ban INI/Jail 解析、fail2ban 安装流程与包管理器识别、ignoreip 输出解析、firewall 三类后端命令与规则解析、known_hosts 匹配、store 读写与审计顺序、软件设置校验）。
+- `cargo test`：67 个单元测试通过（路径清洗、大小格式化、校验、sshd 指令/备份/回滚、fail2ban INI/Jail 解析、fail2ban 安装流程与包管理器识别、ignoreip 输出解析、firewall 三类后端命令与规则解析、known_hosts 匹配、store 读写与审计顺序、软件设置校验）。
 - `cargo clippy --all-targets`：0 warning。
 - Mock API 渲染：全部 8 个页面通过，0 console error。
 - 真实 E2E（WSL Ubuntu 24.04 的 sshd）：
@@ -184,10 +185,13 @@ cargo clippy --all-targets
   - 连接后打开独立服务器标签（不显示工作台）；点“服务器”标签才显示 服务器/设置/关于，再点连接标签恢复管理导航；点 × 关闭并断开，管理导航隐藏；
   - 无边框窗口：标题栏拖动、双击最大化/还原、右上角最小化/最大化/关闭；补 WS_THICKFRAME 后边缘可缩放；浅色主题下标题栏/标签栏同步变色；
   - Fail2ban Docker 修复按钮写入 DOCKER-USER 动作并重启服务；防火墙 iptables 持久化安装并保存规则。
+  - 凭据保存：密码服务器“保存并连接”后关闭标签，再次连接不弹窗；密钥服务器上传文件、保存并连接、关闭后再次连接不弹窗；重启服务后两张卡片自动连接并显示 CPU/内存/存储指标。
+  - `secrets.json` 中密码/私钥文本可读，权限在 Unix 为 0600；不在 profiles/审计/前端存储中出现。凭据只在本机用于 SSH 认证，不通过 SFTP/命令写入目标服务器。
 
 ## 12. 已知限制
 
 - 目标机需要可用的 `sudo -n` 才能执行加固操作；无 sudo 时只读展示并提示。
+- 保存的密码/私钥以明文存放在当前用户私有目录的 `secrets.json`；没有接入 Windows DPAPI / macOS Keychain。Windows 下依赖用户目录 ACL，Unix 下为 0600。
 - 仅支持明文 known_hosts（`|1|` 哈希行无法匹配），不支持证书主机行。
 - 不处理 SSH 证书认证、FIDO/安全密钥、键盘交互认证。
 - Fail2ban 只管理 `jail.local` 中的 `ignoreip`，不解析发行版 include 链的全部语义。

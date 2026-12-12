@@ -799,7 +799,7 @@ strong { font-weight: 650; }
 
 .server-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(352px, 1fr));
   gap: 14px;
 }
 .server-card {
@@ -936,3 +936,19 @@ html[data-theme="light"] .tabs { background: rgba(243, 245, 249, .9); }
 
 .theme-light .tabs { background: rgba(243, 245, 249, .92); }
 .theme-light .titlebar { background: #f7f8fb; }
+
+/* ---------------------------------------------------------------- 服务器卡资源占用 */
+.field textarea[name="keyText"] { min-height: 96px; }
+.sc-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.sc-metric { min-width: 0; }
+.sc-metric .k { display: flex; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--faint); }
+.sc-metric .v { margin-top: 4px; font-size: 11px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sc-bar { height: 4px; margin-top: 6px; border-radius: 99px; background: var(--panel-3); overflow: hidden; }
+.sc-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--primary), var(--primary-hi)); }
+.sc-bar.warn i { background: linear-gradient(90deg, #d79a3c, #e7b65c); }

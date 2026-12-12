@@ -65,21 +65,21 @@
       <div id="auth-password">
         <label class="field">
           <span>密码</span>
-          <input name="password" type="password" autocomplete="new-password" placeholder="不保存到磁盘，仅本次连接使用">
+          <input name="password" type="password" autocomplete="new-password" placeholder="留空则使用已保存的密码">
         </label>
       </div>
 
       <div id="auth-key" class="hidden">
-        <div class="form-grid two">
-          <label class="field">
-            <span>密钥文件</span>
-            <input name="keyPath" placeholder="C:\Users\you\.ssh\id_ed25519">
-          </label>
-          <label class="field">
-            <span>密钥密码（可选）</span>
-            <input name="passphrase" type="password" autocomplete="new-password" placeholder="仅本次连接使用">
-          </label>
-        </div>
+        <label class="field">
+          <span>密钥</span>
+          <textarea name="keyText" rows="4" spellcheck="false" placeholder="粘贴 OpenSSH / PEM 私钥内容，或上传密钥文件"></textarea>
+          <input type="file" id="key-file" accept=".pem,.key,.txt,text/plain" hidden>
+          <span class="row"><button type="button" class="btn ghost sm" id="key-upload">上传密钥文件</button><span class="muted tiny" id="key-file-name">未选择文件</span></span>
+        </label>
+        <label class="field">
+          <span>密钥密码（可选）</span>
+          <input name="passphrase" type="password" autocomplete="new-password" placeholder="留空则使用已保存的密钥口令">
+        </label>
       </div>
 
       <label class="field">
@@ -90,6 +90,7 @@
       <label class="check">
         <input type="checkbox" name="trust"> 首次连接时信任未知主机密钥（TOFU）
       </label>
+      <p class="muted tiny">保存的密码与密钥只写入本机配置目录，不会上传或写入目标服务器。</p>
       <div class="row end form-actions">
         <button type="button" class="btn ghost" id="auth-cancel">取消</button>
         <button type="button" class="btn ghost" id="save-profile">保存</button>

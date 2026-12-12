@@ -17,6 +17,7 @@ const S = {
   connected: false,
   connection: null,
   profiles: [],
+  serversTimer: null,
   defaultUser: '',
   knownHostsPath: '',
   route: '',
@@ -340,6 +341,7 @@ function navigate(route, force = false) {
   S.epoch = (S.epoch || 0) + 1;
   const epoch = S.epoch;
   stopMetrics();
+  stopServerPoll();
   const def = ROUTES[route];
   $('#page-title').textContent = def.title;
   $('#page-sub').textContent = def.sub;
@@ -380,6 +382,19 @@ function setAuthMethod(method) {
 $$('#auth-method button').forEach((btn) => {
   btn.addEventListener('click', () => setAuthMethod(btn.dataset.method));
 });
+
+const keyFile = $('#key-file');
+if (keyFile) {
+  $('#key-upload').addEventListener('click', () => keyFile.click());
+  keyFile.addEventListener('change', async () => {
+    const file = keyFile.files && keyFile.files[0];
+    if (!file) return;
+    const text = await file.text();
+    $('#connect-form').keyText.value = text;
+    $('#key-file-name').textContent = `${file.name}（${(file.size / 1024).toFixed(1)} KB）`;
+    toast('success', '已读取密钥文件', '可继续填写密钥口令后连接。');
+  });
+}
 
 function activateServerTab() {
   if (!S.connected) return;
@@ -440,7 +455,10 @@ $('#connect-form').addEventListener('submit', async (e) => {
         host: data.host,
         port: Number(data.port) || 22,
         user: data.user,
-        keyPath: data.keyPath || '',
+        authMethod: method,
+        password: method === 'password' ? data.password : '',
+        keyText: method === 'key' ? data.keyText : '',
+        passphrase: method === 'key' ? data.passphrase : '',
         group: data.group || '',
         remark: data.remark || '',
       }
@@ -455,9 +473,10 @@ $('#connect-form').addEventListener('submit', async (e) => {
       host: data.host,
       port: Number(data.port) || 22,
       user: data.user,
-      keyPath: method === 'key' ? data.keyPath : '',
+      keyText: method === 'key' ? data.keyText : '',
       password: method === 'password' ? data.password : '',
       passphrase: method === 'key' ? data.passphrase : '',
+      profileName: S.modalMode !== 'add' ? (S.editingName || data.name.trim()) : '',
       trust: form.trust.checked,
     };
     const res = await api('/api/connect', { method: 'POST', body: payload });
@@ -539,7 +558,10 @@ $('#save-profile').addEventListener('click', async () => {
         host: data.host,
         port: Number(data.port) || 22,
         user: data.user,
-        keyPath: data.keyPath,
+        authMethod: authMethod(),
+        password: authMethod() === 'password' ? data.password : '',
+        keyText: authMethod() === 'key' ? data.keyText : '',
+        passphrase: authMethod() === 'key' ? data.passphrase : '',
         group: data.group,
         remark: data.remark,
       },
@@ -568,10 +590,12 @@ $('#profile-select').addEventListener('change', (e) => {
   form.user.value = profile.user || '';
   form.group.value = profile.group || '';
   form.remark.value = profile.remark || '';
-  form.keyPath.value = profile.keyPath || '';
+  form.keyText.value = '';
   form.password.value = '';
   form.passphrase.value = '';
-  setAuthMethod(profile.keyPath ? 'key' : 'password');
+  form.password.placeholder = profile.hasSecret ? '已保存密码，留空沿用' : '留空则使用已保存的密码';
+  form.passphrase.placeholder = profile.hasSecret ? '已保存口令，留空沿用' : '留空则使用已保存的密钥口令';
+  setAuthMethod(profile.authMethod === 'key' || (!profile.authMethod && profile.keyPath) ? 'key' : 'password');
 });
 
 async function disconnectCurrent(button = null) {
@@ -2155,10 +2179,11 @@ function renderSettings(data) {
           ${kv('版本', `GuardShell ${data.version || S.version}`)}
           ${kv('设置文件', S.paths.settings)}
           ${kv('连接配置', S.paths.profiles)}
+          ${kv('本机凭据', S.paths.secrets || '—')}
           ${kv('审计日志', S.paths.audit)}
           ${kv('known_hosts', S.paths.knownHosts)}
         </dl>
-        <p class="muted tiny settings-note">密码、私钥口令不会写入这些文件；设置文件权限为 0600。</p>
+        <p class="muted tiny settings-note">密码与私钥仅保存在本机凭据文件中，不会上传或写入远端服务器；Unix 下权限为 0600。</p>
       </div>
     </div>`;
 
@@ -2261,6 +2286,44 @@ function activeServer(p) {
   return !!(S.connected && S.connection && S.connection.target === serverKey(p));
 }
 
+async function connectSaved(profile, button = null) {
+  if (button) busy(button, true, '连接中…');
+  try {
+    const res = await api('/api/connect', {
+      method: 'POST',
+      body: {
+        name: profile.name,
+        host: profile.host,
+        port: profile.port || 22,
+        user: profile.user,
+        keyPath: profile.authMethod === 'key' ? (profile.keyPath || '') : '',
+        profileName: profile.name,
+        trust: false,
+      },
+    });
+    if (res && res.code === 'unknown_host_key') {
+      openServerModal(profile, 'connect');
+      S.pendingTrust = res;
+      $('#trust-fp').textContent = `${res.keyType || 'ssh'}  ${res.fingerprint || ''}`;
+      $('#trust-panel').classList.remove('hidden');
+      $('#auth-notice').innerHTML = banner('warn', '需要确认主机密钥', res.error || '');
+      return;
+    }
+    if (res && res.ok) {
+      S.connected = true;
+      S.connection = res.connection || null;
+      S.pendingTrust = null;
+      noticeOf(res, '已连接');
+      closeServerModal(true);
+      enterApp();
+    }
+  } catch (err) {
+    toast('error', '连接失败', err.message);
+  } finally {
+    if (button) busy(button, false);
+  }
+}
+
 async function flushPendingSave() {
   const payload = S.pendingSave;
   const oldName = S.pendingEditOld;
@@ -2310,11 +2373,18 @@ async function loadServers(epoch = S.epoch) {
     const card = btn.closest('[data-name]');
     const profile = S.profiles.find((p) => p.name === (card && card.dataset.name));
     if (!profile) return;
-    if (btn.dataset.act === 'connect') openServerModal(profile, 'connect');
+    if (btn.dataset.act === 'manage') {
+      if (activeServer(profile)) activateServerTab();
+      else if (profile.hasSecret) connectSaved(profile, btn);
+      else openServerModal(profile, 'connect');
+    }
+    if (btn.dataset.act === 'connect') {
+      if (profile.hasSecret) connectSaved(profile, btn);
+      else openServerModal(profile, 'connect');
+    }
     if (btn.dataset.act === 'edit') openServerModal(profile, 'edit');
-    if (btn.dataset.act === 'manage') activateServerTab();
     if (btn.dataset.act === 'delete') {
-      if (!confirm(`删除服务器「${profile.name}」？\n只删除本机保存的连接配置，不会修改远端主机。`)) return;
+      if (!confirm(`删除服务器「${profile.name}」？\n只删除本机保存的连接配置与凭据，不会修改远端主机。`)) return;
       busy(btn, true, '删除中…');
       try {
         const res = await api('/api/profiles/delete', { method: 'POST', body: { name: profile.name } });
@@ -2328,8 +2398,54 @@ async function loadServers(epoch = S.epoch) {
       }
     }
   });
-  if (epoch !== S.epoch) return;
+  try {
+    const data = await api('/api/servers');
+    if (epoch !== S.epoch) return;
+    S.profiles = data.servers || S.profiles;
+  } catch (err) {
+    if (epoch !== S.epoch) return;
+    toast('warn', '读取服务器状态失败', err.message);
+  }
   renderServerCards();
+  startServerPoll();
+}
+
+function stopServerPoll() {
+  if (S.serversTimer) clearInterval(S.serversTimer);
+  S.serversTimer = null;
+}
+
+function startServerPoll() {
+  stopServerPoll();
+  S.serversTimer = setInterval(async () => {
+    if (S.route !== 'servers') return;
+    try {
+      const data = await api('/api/servers');
+      S.profiles = data.servers || S.profiles;
+      renderServerCards();
+    } catch (_) { /* 静默轮询失败 */ }
+  }, 10000);
+}
+
+function fmtGB(bytes) {
+  return `${(Number(bytes || 0) / 1073741824).toFixed(2)}GB`;
+}
+
+function metricBar(value) {
+  const pct = Math.max(0, Math.min(100, Number(value) || 0));
+  return `<div class="sc-bar ${pct >= 85 ? 'warn' : ''}"><i style="width:${pct.toFixed(1)}%"></i></div>`;
+}
+
+function serverMetrics(m) {
+  if (!m) return '';
+  const cpu = Number(m.cpu && m.cpu.usagePercent) || 0;
+  const memPct = Number(m.memory && m.memory.percent) || 0;
+  const diskPct = Number(m.disk && m.disk.percent) || 0;
+  return `<div class="sc-metrics">
+    <div class="sc-metric"><div class="k"><span>CPU</span><span>${cpu.toFixed(1)}%</span></div><div class="v">${m.cpu && m.cpu.cores ? `${m.cpu.cores} 核` : '—'}</div>${metricBar(cpu)}</div>
+    <div class="sc-metric"><div class="k"><span>内存</span><span>${memPct.toFixed(1)}%</span></div><div class="v">${fmtGB(m.memory && m.memory.usedBytes)} / ${fmtGB(m.memory && m.memory.totalBytes)}</div>${metricBar(memPct)}</div>
+    <div class="sc-metric"><div class="k"><span>存储</span><span>${diskPct.toFixed(1)}%</span></div><div class="v">${fmtGB(m.disk && m.disk.usedBytes)} / ${fmtGB(m.disk && m.disk.totalBytes)}</div>${metricBar(diskPct)}</div>
+  </div>`;
 }
 
 function renderServerCards() {
@@ -2363,10 +2479,11 @@ function renderServerCards() {
     return;
   }
   grid.innerHTML = `<div class="server-grid">${list.map((p) => {
-    const active = activeServer(p);
+    const active = !!p.connected || activeServer(p);
     const initial = (p.name || p.host || '?').trim().charAt(0).toUpperCase();
     const group = p.group ? `<span class="pill info">${esc(p.group)}</span>` : '';
-    const key = p.keyPath ? '<span class="pill neutral">密钥</span>' : '';
+    const key = (p.authMethod === 'key' || (!p.authMethod && p.keyPath)) ? '<span class="pill neutral">密钥</span>' : '';
+    const metrics = p.connected && p.metrics ? serverMetrics(p.metrics) : '';
     const status = active
       ? '<span class="pill ok">已连接</span>'
       : '<span class="pill neutral">未连接</span>';
@@ -2381,9 +2498,10 @@ function renderServerCards() {
       </div>
       ${group || key ? `<div class="sc-tags">${group}${key}</div>` : ''}
       <div class="sc-remark">${esc(p.remark || '未填写备注')}</div>
+      ${metrics}
       <div class="sc-actions">
         ${active
-          ? '<button type="button" class="btn primary sm" data-act="manage">进入管理</button>'
+          ? '<button type="button" class="btn primary sm" data-act="manage">管理</button>'
           : '<button type="button" class="btn primary sm" data-act="connect">连接</button>'}
         <span class="grow"></span>
         <button type="button" class="btn ghost sm" data-act="edit">编辑</button>
@@ -2407,14 +2525,29 @@ function openServerModal(profile = null, mode = 'add') {
     form.user.value = profile.user || 'root';
     form.group.value = profile.group || '';
     form.remark.value = profile.remark || '';
-    form.keyPath.value = profile.keyPath || '';
-    setAuthMethod(profile.keyPath ? 'key' : 'password');
+    form.keyText.value = '';
+    form.keyText.placeholder = profile.hasKey
+      ? '已保存密钥；留空沿用，或粘贴新密钥 / 上传文件'
+      : '粘贴 OpenSSH / PEM 私钥内容，或上传密钥文件';
+    form.password.placeholder = profile.hasSecret
+      ? '已保存密码，留空沿用'
+      : '留空则使用已保存的密码';
+    form.passphrase.placeholder = profile.hasSecret ? '已保存口令，留空沿用' : '留空则使用已保存的密钥口令';
+    setAuthMethod(profile.authMethod === 'key' || (!profile.authMethod && profile.keyPath) ? 'key' : 'password');
   } else {
     form.user.value = 'root';
+    form.keyText.value = '';
+    form.keyText.placeholder = '粘贴 OpenSSH / PEM 私钥内容，或上传密钥文件';
+    form.password.placeholder = '留空则使用已保存的密码';
+    form.passphrase.placeholder = '留空则使用已保存的密钥口令';
     setAuthMethod('password');
   }
   form.password.value = '';
   form.passphrase.value = '';
+  const file = $('#key-file');
+  if (file) file.value = '';
+  const fileName = $('#key-file-name');
+  if (fileName) fileName.textContent = '未选择文件';
   $('#auth-context').textContent = mode === 'edit' ? '编辑服务器' : (mode === 'connect' ? '连接服务器' : '添加服务器');
   const canSave = mode !== 'connect';
   $('#save-profile').classList.toggle('hidden', !canSave);
@@ -2455,13 +2588,13 @@ async function loadAbout(epoch = S.epoch) {
           <div class="brand-logo"><svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 2 4 5.5v6.2c0 5 3.4 9.1 8 10.3 4.6-1.2 8-5.3 8-10.3V5.5L12 2Zm0 3.1 5 2.2v4.4c0 3.6-2.2 6.7-5 7.8-2.8-1.1-5-4.2-5-7.8V7.3l5-2.2Zm-1 9.6 4.3-4.3-1.4-1.4L11 12l-1.6-1.6-1.4 1.4L11 14.7Z"/></svg></div>
           <div><h1>GuardShell</h1><p class="muted">SSH 安全面板 · 远程连接加固与审计</p></div>
         </div>
-        <p class="muted" style="line-height:1.8">面向单台 Linux 主机的 SSH 安全控制台：连接管理、SSH 加固、用户与登录审计、Fail2ban、防火墙、文件管理与命令终端。所有控制只在目标主机上执行，界面与配置保存在本机。</p>
+        <p class="muted" style="line-height:1.8">面向单台 Linux 主机的 SSH 安全控制台：连接管理、SSH 加固、用户与登录审计、Fail2ban、防火墙、文件管理与命令终端。所有控制只在目标主机上执行，界面、配置与连接凭据只保存在本机。</p>
         <div class="about-list" style="margin-top:16px">
           ${row('版本', `GuardShell ${S.version}`)}
           ${row('技术栈', 'Rust · axum · russh · WebView2')}
           ${row('界面', '单页 HTML/CSS/JS，本地回环访问')}
           ${row('安全模型', '仅监听 127.0.0.1，Cookie + CSRF 保护')}
-          ${row('密码处理', '不落盘；仅本次连接使用')}
+          ${row('密码与密钥', '仅保存在本机 secrets.json；不会上传或写入目标服务器')}
         </div>
       </div>
       <div class="card col-4">
@@ -2469,12 +2602,13 @@ async function loadAbout(epoch = S.epoch) {
         <div class="about-list">
           ${row('设置文件', paths.settings)}
           ${row('服务器配置', paths.profiles)}
+          ${row('本机凭据', paths.secrets || '—')}
           ${row('审计日志', paths.audit)}
           ${row('known_hosts', paths.knownHosts)}
         </div>
         <div class="notice warn" style="margin-top:16px">
           <strong>提示</strong>
-          <span>管理操作依赖目标用户的免密 sudo（NOPASSWD）。密码与私钥口令不会写入上述文件。</span>
+          <span>管理操作依赖目标用户的免密 sudo（NOPASSWD）。密码与私钥只保存在本机凭据文件中，不会上传或写入远端主机。</span>
         </div>
       </div>
     </div>`;

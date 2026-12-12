@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use russh::client::{self, Handle};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
+use russh::keys::{decode_secret_key, load_secret_key, PrivateKeyWithHashAlg};
 use russh::{ChannelMsg, Disconnect};
 use tokio::sync::Mutex;
 
@@ -259,7 +259,30 @@ pub async fn connect(
     // 认证：优先私钥，失败后尝试密码（与原 Go 版行为一致）。
     let key_path = expand_tilde(&cfg.key_path);
     let mut authenticated = false;
-    if !key_path.trim().is_empty() {
+    if !cfg.key_text.trim().is_empty() {
+        let passphrase = if cfg.passphrase.is_empty() {
+            None
+        } else {
+            Some(cfg.passphrase.as_str())
+        };
+        let key = decode_secret_key(cfg.key_text.trim(), passphrase)
+            .map_err(|e| ConnectError::Key(format!("内联私钥解析失败: {e}")))?;
+        let rsa_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        let key = PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash);
+        match handle
+            .authenticate_publickey(cfg.user.trim().to_string(), key)
+            .await
+        {
+            Ok(result) if result.success() => authenticated = true,
+            Ok(_) => {}
+            Err(err) => return Err(ConnectError::Ssh(err.to_string())),
+        }
+    } else if !key_path.trim().is_empty() {
         let passphrase = if cfg.passphrase.is_empty() {
             None
         } else {

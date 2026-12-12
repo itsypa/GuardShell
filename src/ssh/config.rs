@@ -14,6 +14,9 @@ pub struct ConnectConfig {
     pub user: String,
     #[serde(default)]
     pub key_path: String,
+    /// 直接粘贴的私钥文本（优先于 key_path）。
+    #[serde(default)]
+    pub key_text: String,
     #[serde(default)]
     pub password: String,
     #[serde(default)]
@@ -71,6 +74,8 @@ impl ConnectConfig {
             hasher.update([0u8]);
         }
         hasher.update(sha256_hex(self.password.as_bytes()).as_bytes());
+        hasher.update([0u8]);
+        hasher.update(sha256_hex(self.key_text.as_bytes()).as_bytes());
         hex::encode(hasher.finalize())
     }
 }

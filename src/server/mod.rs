@@ -34,7 +34,8 @@ use crate::filemgr::{self, SftpClient};
 use crate::security;
 use crate::ssh::{ConnectConfig, ConnectError, Connection, Manager, ManagerOptions};
 use crate::store::{
-    self, AppSettings, AuditEntry, AuditLog, ProfileDescriptor, ProfileStore, SettingsStore,
+    self, AppSettings, AuditEntry, AuditLog, ProfileDescriptor, ProfileStore, SecretEntry,
+    SecretStore, SettingsStore,
 };
 
 static WEBUI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/webui");
@@ -77,6 +78,7 @@ pub struct AppState {
     pub manager: Arc<Manager>,
     pub sessions: Arc<SessionStore>,
     pub profiles: Arc<ProfileStore>,
+    pub secrets: Arc<SecretStore>,
     pub settings: Arc<SettingsStore>,
     pub audit: Arc<AuditLog>,
 }
@@ -89,6 +91,7 @@ impl AppState {
             idle_timeout: opts.idle_timeout,
         }));
         let profiles = Arc::new(ProfileStore::new(opts.profiles_path.clone())?);
+        let secrets = Arc::new(SecretStore::for_profiles(opts.profiles_path.as_deref())?);
         // 设置与连接配置放在同一目录，便于便携部署与测试隔离。
         let settings_path = opts
             .profiles_path
@@ -101,6 +104,7 @@ impl AppState {
             opts: Arc::new(opts),
             manager,
             profiles,
+            secrets,
             settings,
             audit,
         })
@@ -425,6 +429,7 @@ impl Server {
             .await
             .map_err(|e| AppError::internal(format!("监听 {} 失败: {e}", opts.addr)))?;
         let state = AppState::new(opts)?;
+        state.spawn_auto_connect();
         Ok(Self { state, listener })
     }
 
@@ -458,6 +463,7 @@ impl Server {
             .route("/api/connect", post(connect))
             .route("/api/connect/trust", post(connect_trust))
             .route("/api/disconnect", post(disconnect))
+            .route("/api/servers", get(servers_page))
             .route("/api/profiles/save", post(profile_save))
             .route("/api/profiles/delete", post(profile_delete))
             .route("/api/dashboard", get(dashboard))
@@ -629,6 +635,107 @@ fn mime_for(path: &str) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------- 服务器与凭据
+
+fn profile_auth(profile: &ProfileDescriptor) -> &'static str {
+    if profile.auth_method == "key"
+        || (profile.auth_method.trim().is_empty() && profile.key_path.is_some())
+    {
+        "key"
+    } else {
+        "password"
+    }
+}
+
+/// 用保存的凭据构造连接参数；没有可用凭据时返回 None。
+fn connect_config_for(
+    profile: &ProfileDescriptor,
+    secret: Option<&SecretEntry>,
+) -> Option<ConnectConfig> {
+    let secret = secret.cloned().unwrap_or_default();
+    let key_auth = profile_auth(profile) == "key";
+    let key_text = if key_auth {
+        secret
+            .key_text
+            .clone()
+            .or_else(|| profile.key_path.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let password = if key_auth {
+        String::new()
+    } else {
+        secret.password.clone().unwrap_or_default()
+    };
+    if password.is_empty() && key_text.trim().is_empty() {
+        return None;
+    }
+    Some(ConnectConfig {
+        name: profile.name.clone(),
+        host: profile.host.clone(),
+        port: if profile.port == 0 { 22 } else { profile.port },
+        user: profile.user.clone(),
+        key_path: if key_auth {
+            profile.key_path.clone().unwrap_or_default()
+        } else {
+            String::new()
+        },
+        key_text,
+        password,
+        passphrase: secret.key_passphrase.unwrap_or_default(),
+        trust_new_host_key: false,
+    })
+}
+
+fn profile_json(state: &AppState, profile: &ProfileDescriptor) -> Value {
+    let secret = state.secrets.get(&profile.name);
+    json!({
+        "name": profile.name,
+        "host": profile.host,
+        "port": if profile.port == 0 { 22 } else { profile.port },
+        "user": profile.user,
+        "keyPath": profile.key_path,
+        "authMethod": profile_auth(profile),
+        "group": profile.group,
+        "remark": profile.remark,
+        "hasSecret": secret.as_ref().is_some_and(SecretEntry::has_any),
+        "hasKey": secret.as_ref().and_then(|s| s.key_text.as_ref()).is_some_and(|v| !v.is_empty()),
+    })
+}
+
+fn profiles_payload(state: &AppState) -> Value {
+    Value::Array(
+        state
+            .profiles
+            .list()
+            .iter()
+            .map(|p| profile_json(state, p))
+            .collect(),
+    )
+}
+
+impl AppState {
+    /// 启动后后台连接所有已保存凭据的服务器；失败只记录日志，不阻塞界面。
+    pub fn spawn_auto_connect(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            for profile in state.profiles.list() {
+                let Some(secret) = state.secrets.get(&profile.name) else {
+                    continue;
+                };
+                let Some(cfg) = connect_config_for(&profile, Some(&secret)) else {
+                    continue;
+                };
+                match state.manager.connect(&cfg).await {
+                    Ok(conn) => tracing::info!(server = %cfg.label(), target = %conn.target, "自动连接成功"),
+                    Err(err) => tracing::warn!(server = %cfg.label(), "自动连接失败: {err}"),
+                }
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------- 引导与会话
 
 async fn bootstrap(
@@ -651,7 +758,7 @@ async fn bootstrap(
         "version": state.opts.version,
         "connected": connected,
         "connection": conn_info,
-        "profiles": state.profiles.list(),
+        "profiles": profiles_payload(&state),
         "defaultUser": store::current_user(),
         "knownHostsPath": state.opts.known_hosts_path.to_string_lossy(),
         "platform": std::env::consts::OS,
@@ -664,8 +771,10 @@ async fn bootstrap(
 fn local_paths(state: &AppState) -> Value {
     json!({
         "profiles": state.profiles.path().to_string_lossy(),
+        "secrets": state.secrets.path().to_string_lossy(),
         "audit": state.audit.path().to_string_lossy(),
         "settings": state.settings.path().to_string_lossy(),
+        "secrets": state.secrets.path().to_string_lossy(),
         "knownHosts": state.opts.known_hosts_path.to_string_lossy(),
     })
 }
@@ -683,10 +792,16 @@ struct ConnectRequest {
     user: String,
     #[serde(default)]
     key_path: String,
+    /// 粘贴的私钥文本；为空时若提供 profileName 则读取已保存凭据。
+    #[serde(default)]
+    key_text: String,
     #[serde(default)]
     password: String,
     #[serde(default)]
     passphrase: String,
+    /// 已保存配置名称，用于复用 secrets.json 中的密码/私钥。
+    #[serde(default)]
+    profile_name: String,
     #[serde(default)]
     trust: bool,
     #[serde(default)]
@@ -728,6 +843,22 @@ async fn connect(
 
     let host = req.host.trim().to_string();
     let user = req.user.trim().to_string();
+    let mut password = req.password;
+    let mut passphrase = req.passphrase;
+    let mut key_text = req.key_text.trim().to_string();
+    if !req.profile_name.trim().is_empty() {
+        if let Some(secret) = state.secrets.get(req.profile_name.trim()) {
+            if password.is_empty() {
+                password = secret.password.unwrap_or_default();
+            }
+            if passphrase.is_empty() {
+                passphrase = secret.key_passphrase.unwrap_or_default();
+            }
+            if key_text.is_empty() {
+                key_text = secret.key_text.unwrap_or_default();
+            }
+        }
+    }
     let port = req.port.unwrap_or(22);
     security::validate::validate_port(port).map_err(ApiError::bad)?;
     if !valid_host_pattern(&host) {
@@ -742,8 +873,9 @@ async fn connect(
         port,
         user,
         key_path: req.key_path.trim().to_string(),
-        password: req.password,
-        passphrase: req.passphrase,
+        key_text,
+        password,
+        passphrase,
         trust_new_host_key: req.trust,
     };
     cfg.validate().map_err(ApiError::bad)?;
@@ -837,13 +969,27 @@ async fn disconnect(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveProfileRequest {
+    #[serde(flatten)]
+    profile: ProfileDescriptor,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    key_text: String,
+    #[serde(default)]
+    passphrase: String,
+}
+
 async fn profile_save(
     State(state): State<AppState>,
     Extension(sess): Extension<Arc<Session>>,
     headers: HeaderMap,
-    ApiJson(profile): ApiJson<ProfileDescriptor>,
+    ApiJson(req): ApiJson<SaveProfileRequest>,
 ) -> ApiResult {
     require_csrf(&sess, &headers)?;
+    let profile = req.profile;
     let name = profile.name.trim().to_string();
     if name.is_empty() || profile.host.trim().is_empty() || profile.user.trim().is_empty() {
         return Err(ApiError::bad("名称、地址、用户名均不能为空"));
@@ -864,14 +1010,31 @@ async fn profile_save(
         .remark
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    profile.auth_method = if profile.auth_method == "key" { "key".into() } else { "password".into() };
+    if profile.auth_method == "password" {
+        profile.key_path = None;
+    }
+    let mut secret = state.secrets.get(&name).unwrap_or_default();
+    if !req.password.is_empty() {
+        secret.password = Some(req.password);
+    }
+    if !req.key_text.trim().is_empty() {
+        secret.key_text = Some(req.key_text.trim().to_string());
+    }
+    if !req.passphrase.is_empty() {
+        secret.key_passphrase = Some(req.passphrase);
+    }
+    if secret.has_any() {
+        state.secrets.set(&name, secret).map_err(ApiError::from)?;
+    }
     state.profiles.save(profile).map_err(ApiError::from)?;
     Ok(Json(json!({
         "ok": true,
-        "profiles": state.profiles.list(),
+        "profiles": profiles_payload(&state),
         "notice": {
             "kind": "success",
             "title": format!("已保存连接配置 {name}"),
-            "message": "出于安全考虑，密码与私钥口令不会被保存。",
+            "message": "连接凭据已写入本机 secrets.json（仅当前用户可读）。",
         },
     })))
 }
@@ -892,11 +1055,39 @@ async fn profile_delete(
         .profiles
         .delete(req.name.trim())
         .map_err(ApiError::from)?;
+    state.secrets.delete(req.name.trim()).map_err(ApiError::from)?;
     Ok(Json(json!({
         "ok": true,
-        "profiles": state.profiles.list(),
+        "profiles": profiles_payload(&state),
         "notice": notice("success", "已删除连接配置", req.name.trim()),
     })))
+}
+
+// ---------------------------------------------------------------- 服务器卡片
+
+async fn servers_page(
+    State(state): State<AppState>,
+    Extension(_sess): Extension<Arc<Session>>,
+) -> ApiResult {
+    let mut servers = Vec::new();
+    for profile in state.profiles.list() {
+        let mut value = profile_json(&state, &profile);
+        value["connected"] = json!(false);
+        if let Some(secret) = state.secrets.get(&profile.name) {
+            if let Some(cfg) = connect_config_for(&profile, Some(&secret)) {
+                if let Some(conn) = state.manager.cached(&cfg).await {
+                    value["connected"] = json!(true);
+                    if let Ok(Ok(metrics)) =
+                        tokio::time::timeout(Duration::from_millis(2500), security::metrics::collect_metrics(&*conn)).await
+                    {
+                        value["metrics"] = json!(metrics);
+                    }
+                }
+            }
+        }
+        servers.push(value);
+    }
+    Ok(Json(json!({ "ok": true, "servers": servers })))
 }
 
 // ---------------------------------------------------------------- 总览
@@ -2530,5 +2721,25 @@ mod tests {
         let crumbs = build_crumbs("/home/user");
         assert_eq!(crumbs.len(), 3);
         assert_eq!(crumbs[2]["path"], "/home/user");
+    }
+
+    #[test]
+    fn save_profile_request_reads_camel_case_credentials() {
+        let raw = serde_json::json!({
+            "name": "k",
+            "host": "127.0.0.1",
+            "port": 22,
+            "user": "root",
+            "authMethod": "key",
+            "keyText": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "passphrase": "pp",
+            "group": "g",
+            "remark": "r"
+        });
+        let req: SaveProfileRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(req.profile.auth_method, "key");
+        assert_eq!(req.profile.group.as_deref(), Some("g"));
+        assert_eq!(req.key_text, "-----BEGIN OPENSSH PRIVATE KEY-----");
+        assert_eq!(req.passphrase, "pp");
     }
 }
