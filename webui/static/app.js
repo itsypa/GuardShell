@@ -1976,6 +1976,7 @@ async function loadTerminal(epoch = S.epoch) {
   const scroll = $('#term-scroll');
   const input = $('#term-input');
   const status = $('#term-status');
+  const box = $('#view .terminal');
   const render = () => {
     output.textContent = termState.lines.join('');
     scroll.scrollTop = scroll.scrollHeight;
@@ -1998,6 +1999,76 @@ async function loadTerminal(epoch = S.epoch) {
     termState.lines.push(clean.endsWith('\n') ? clean : clean + '\n');
     if (termState.lines.length > 500) termState.lines = termState.lines.slice(-400);
     render();
+  };
+  // 流式输出直接追加分片，不强制补换行（否则会打断进度条/慢速输出）。
+  const appendChunk = (text) => {
+    const clean = stripAnsi(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    if (!clean) return;
+    termState.lines.push(clean);
+    if (termState.lines.length > 1200) termState.lines = termState.lines.slice(-900);
+    render();
+  };
+  const ensureNewline = () => {
+    const last = termState.lines[termState.lines.length - 1];
+    if (last && !last.endsWith('\n')) {
+      termState.lines.push('\n');
+      render();
+    }
+  };
+
+  // 以 NDJSON 流读取 /api/terminal/stream：命令执行过程中边收边显示。
+  const streamExec = async (command, onData) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (S.csrf) headers['X-CSRF-Token'] = S.csrf;
+    const res = await fetch('/api/terminal/stream', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({ command }),
+    });
+    if (!res.ok) {
+      let message = `请求失败（HTTP ${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data && data.error) message = data.error;
+      } catch {}
+      throw new Error(message);
+    }
+    if (!res.body) throw new Error('当前环境不支持流式响应');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let done = null;
+    const handleLine = (line) => {
+      const text = line.trim();
+      if (!text) return;
+      let event;
+      try {
+        event = JSON.parse(text);
+      } catch {
+        return;
+      }
+      if (event.type === 'data') {
+        onData(event.stream, event.text || '');
+      } else if (event.type === 'error') {
+        appendChunk(`\n[错误] ${event.message || '执行失败'}\n`);
+      } else if (event.type === 'done') {
+        done = event;
+      }
+    };
+    for (;;) {
+      const { value, done: eof } = await reader.read();
+      if (eof) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        handleLine(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+    return done || { failed: true, output: '' };
   };
 
   // 读取当前用户、主机名、目录，用于构造 MobaXterm/OrcaTerm 风格的提示符。
@@ -2026,10 +2097,16 @@ async function loadTerminal(epoch = S.epoch) {
     if (termState.busy) return;
     termState.busy = true;
     input.disabled = true;
-    setStatus('执行中…');
+    box.classList.add('running');
+    const startedAt = Date.now();
+    setStatus('执行中 0.0s');
+    const timer = setInterval(() => {
+      setStatus(`执行中 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+    }, 100);
     const promptText = termPromptText();
     termState.lines.push(`${promptText} ${command}\n`);
     render();
+    let failed = false;
     try {
       if (command === 'clear') {
         termState.lines = [];
@@ -2041,6 +2118,7 @@ async function loadTerminal(epoch = S.epoch) {
         const out = stripAnsi(res.output || '').trim();
         if (res.failed) {
           append(out || '[错误] 切换目录失败\n');
+          failed = true;
         } else {
           const lines = out.split('\n').filter(Boolean);
           const dir = lines.length ? lines[lines.length - 1].trim() : '';
@@ -2048,18 +2126,25 @@ async function loadTerminal(epoch = S.epoch) {
           if (arg === '-') append(out + '\n');
         }
       } else {
-        const res = await exec(`cd ${shQuote(termState.cwd || '~')} && ${command}`);
-        const text = stripAnsi(res.output || '');
-        if (text) append(text);
-        else if (!res.failed) append('');
+        const wrapped = `cd ${shQuote(termState.cwd || '~')} && ${command}`;
+        const res = await streamExec(wrapped, (_stream, text) => appendChunk(text));
+        failed = !!res.failed;
+        ensureNewline();
+        if (failed && res.exitStatus !== null && res.exitStatus !== undefined) {
+          appendChunk(`[命令退出码 ${res.exitStatus}]\n`);
+        }
       }
     } catch (err) {
       append(`[错误] ${err.message}\n`);
+      failed = true;
     } finally {
+      clearInterval(timer);
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
       termState.busy = false;
       input.disabled = false;
+      box.classList.remove('running');
       renderTermPrompt();
-      setStatus('就绪', 'ok');
+      setStatus(`${failed ? '失败' : '完成'} · ${elapsed}s`, failed ? 'bad' : 'ok');
       input.focus();
       scroll.scrollTop = scroll.scrollHeight;
     }

@@ -6,5 +6,5 @@ pub mod manager;
 
 pub use client::{ConnectError, Connection};
 pub use config::ConnectConfig;
-pub use exec::ExecError;
+pub use exec::{ExecError, StreamEvent, StreamResult};
 pub use manager::{Manager, ManagerOptions};

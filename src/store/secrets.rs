@@ -31,10 +31,7 @@ impl SecretEntry {
     pub fn has_any(&self) -> bool {
         self.password.as_ref().is_some_and(|v| !v.is_empty())
             || self.key_text.as_ref().is_some_and(|v| !v.is_empty())
-            || self
-                .key_passphrase
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
+            || self.key_passphrase.as_ref().is_some_and(|v| !v.is_empty())
     }
 
     fn normalize(mut self) -> Self {

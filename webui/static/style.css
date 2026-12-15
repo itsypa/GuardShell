@@ -514,6 +514,7 @@ td.actions .btn { margin-left: 6px; }
 }
 .term-input:focus { border: 0; box-shadow: none; background: transparent; padding: 0; }
 .term-input:disabled { opacity: .55; }
+.terminal.running .term-line { display: none; }
 .term-status { color: var(--muted); }
 .term-status.ok { color: var(--success); }
 .term-status.bad { color: var(--danger); }

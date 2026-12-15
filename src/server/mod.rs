@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Multipart, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
@@ -21,6 +21,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine;
+use futures_util::stream;
 use include_dir::{include_dir, Dir};
 use percent_encoding::{percent_encode, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
@@ -32,7 +33,9 @@ use tokio_util::io::ReaderStream;
 use crate::error::AppError;
 use crate::filemgr::{self, SftpClient};
 use crate::security;
-use crate::ssh::{ConnectConfig, ConnectError, Connection, Manager, ManagerOptions};
+use crate::ssh::{
+    ConnectConfig, ConnectError, Connection, ExecError, Manager, ManagerOptions, StreamEvent,
+};
 use crate::store::{
     self, AppSettings, AuditEntry, AuditLog, ProfileDescriptor, ProfileStore, SecretEntry,
     SecretStore, SettingsStore,
@@ -497,6 +500,7 @@ impl Server {
             .route("/api/firewall/port", post(firewall_port))
             .route("/api/firewall/persist", post(firewall_persist))
             .route("/api/terminal/run", post(terminal_run))
+            .route("/api/terminal/stream", post(terminal_stream))
             .route("/api/sftp/list", get(sftp_list))
             .route("/api/sftp/view", get(sftp_view))
             .route("/api/sftp/download", get(sftp_download))
@@ -728,7 +732,9 @@ impl AppState {
                     continue;
                 };
                 match state.manager.connect(&cfg).await {
-                    Ok(conn) => tracing::info!(server = %cfg.label(), target = %conn.target, "自动连接成功"),
+                    Ok(conn) => {
+                        tracing::info!(server = %cfg.label(), target = %conn.target, "自动连接成功")
+                    }
                     Err(err) => tracing::warn!(server = %cfg.label(), "自动连接失败: {err}"),
                 }
             }
@@ -1010,7 +1016,11 @@ async fn profile_save(
         .remark
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
-    profile.auth_method = if profile.auth_method == "key" { "key".into() } else { "password".into() };
+    profile.auth_method = if profile.auth_method == "key" {
+        "key".into()
+    } else {
+        "password".into()
+    };
     if profile.auth_method == "password" {
         profile.key_path = None;
     }
@@ -1055,7 +1065,10 @@ async fn profile_delete(
         .profiles
         .delete(req.name.trim())
         .map_err(ApiError::from)?;
-    state.secrets.delete(req.name.trim()).map_err(ApiError::from)?;
+    state
+        .secrets
+        .delete(req.name.trim())
+        .map_err(ApiError::from)?;
     Ok(Json(json!({
         "ok": true,
         "profiles": profiles_payload(&state),
@@ -1077,8 +1090,11 @@ async fn servers_page(
             if let Some(cfg) = connect_config_for(&profile, Some(&secret)) {
                 if let Some(conn) = state.manager.cached(&cfg).await {
                     value["connected"] = json!(true);
-                    if let Ok(Ok(metrics)) =
-                        tokio::time::timeout(Duration::from_millis(2500), security::metrics::collect_metrics(&*conn)).await
+                    if let Ok(Ok(metrics)) = tokio::time::timeout(
+                        Duration::from_millis(2500),
+                        security::metrics::collect_metrics(&*conn),
+                    )
+                    .await
                     {
                         value["metrics"] = json!(metrics);
                     }
@@ -2250,6 +2266,112 @@ async fn terminal_run(
         "failed": failed,
         "truncated": truncated,
     })))
+}
+
+/// 终端实时输出：POST 请求携带命令，响应为 NDJSON 事件流。
+/// 事件类型：`{"type":"data","stream":"stdout|stderr","text":"…"}`、
+/// `{"type":"truncated"}`、`{"type":"error","message":"…"}`、
+/// `{"type":"done","failed":false,"truncated":false,"exitStatus":0}`。
+async fn terminal_stream(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<CommandRequest>,
+) -> Result<Response, ApiError> {
+    require_csrf(&sess, &headers)?;
+    let conn = connection_for(&state, &sess).await?;
+    let command = req.command.trim().to_string();
+    if command.is_empty() {
+        return Err(ApiError::bad("命令不能为空"));
+    }
+    if command.len() > 4096 {
+        return Err(ApiError::bad("命令过长（最多 4096 字符）"));
+    }
+
+    let (line_tx, line_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let task_state = state.clone();
+    let task_sess = sess.clone();
+    let task_conn = conn.clone();
+    let task_cmd = command.clone();
+
+    tokio::spawn(async move {
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+        let forward_tx = line_tx.clone();
+        let forward = tokio::spawn(async move {
+            let mut truncated = false;
+            while let Some(event) = ev_rx.recv().await {
+                let line = match event {
+                    StreamEvent::Data { stderr, text } => json!({
+                        "type": "data",
+                        "stream": if stderr { "stderr" } else { "stdout" },
+                        "text": text,
+                    })
+                    .to_string(),
+                    StreamEvent::Truncated => {
+                        truncated = true;
+                        json!({"type": "truncated"}).to_string()
+                    }
+                };
+                if forward_tx.send(line + "\n").await.is_err() {
+                    break;
+                }
+            }
+            truncated
+        });
+
+        let result = task_conn
+            .run_stream(&task_cmd, TERMINAL_MAX_OUTPUT, ev_tx)
+            .await;
+        let truncated = forward.await.unwrap_or(false);
+
+        let (failed, output, message, status) = match result {
+            Ok(res) => (false, res.output, None, None),
+            Err(ExecError::Command { output, status }) => (true, output, None, Some(status)),
+            Err(ExecError::Timeout(secs)) => (
+                true,
+                String::new(),
+                Some(format!("远端命令超时（{secs} 秒）")),
+                None,
+            ),
+            Err(ExecError::Transport(msg)) => (true, String::new(), Some(msg), None),
+        };
+        if let Some(msg) = &message {
+            let line = json!({"type": "error", "message": msg}).to_string();
+            let _ = line_tx.send(line + "\n").await;
+        }
+        let mut done = json!({
+            "type": "done",
+            "command": task_cmd,
+            "failed": failed,
+            "truncated": truncated || (output.len() > TERMINAL_MAX_OUTPUT),
+            "exitStatus": status,
+        });
+        if message.is_none() {
+            done["output"] = json!(output);
+        }
+        let _ = line_tx.send(done.to_string() + "\n").await;
+        record(
+            &task_state,
+            &task_sess,
+            Some(&task_conn),
+            "terminal.run",
+            &task_cmd,
+            if failed { "失败" } else { "成功" },
+        );
+    });
+
+    let body_stream = stream::unfold(line_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|line| (Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(body_stream))
+        .map_err(|e| ApiError::internal(format!("构建终端输出流失败: {e}")))
 }
 
 // ---------------------------------------------------------------- SFTP

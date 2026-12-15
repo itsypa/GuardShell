@@ -193,6 +193,25 @@ impl Connection {
             .await
     }
 
+    /// 执行命令并把 stdout/stderr 增量写入 `events`，供终端实时展示。
+    pub async fn run_stream(
+        &self,
+        command: &str,
+        max_output: usize,
+        events: tokio::sync::mpsc::Sender<super::exec::StreamEvent>,
+    ) -> Result<super::exec::StreamResult, super::exec::ExecError> {
+        self.touch();
+        let mut handle = self.handle.lock().await;
+        super::exec::run_command_stream(
+            &mut handle,
+            command,
+            max_output,
+            self.operation_timeout,
+            events,
+        )
+        .await
+    }
+
     /// 打开一个 SFTP 子系统会话。
     pub async fn open_sftp(
         &self,
