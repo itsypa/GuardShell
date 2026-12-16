@@ -63,16 +63,16 @@ cargo clippy --all-targets
 | `src/server/mod.rs` | `internal/server` | Axum 路由、会话/CSRF/Host 校验、安全头、静态资源 |
 | `src/ui/mod.rs` | `desktop_*.go` | wry + tao 桌面窗口 |
 | `src/webui/mod.rs` | `ui/embed.go` | `include_dir!` 内嵌 `webui/` |
-| `webui/` | `ui/` 静态资源 | 无框架 HTML/CSS/JS 前端 |
+| `webui/` | `ui/` 静态资源 | 无框架 HTML/CSS/JS 前端；`static/vendor/` 内置 xterm.js（5.5.0）、addon-fit（0.10.0）与许可证 |
 
 ## 4. HTTP 层与安全模型
 
-- 路由全部集中在 `src/server/mod.rs`（`/api/bootstrap`、`/api/connect`、`/api/connect/trust`、`/api/disconnect`、servers、profiles、settings、settings/reset、dashboard、metrics、ssh、ssh/logins、users、users/{add,password,login,update,delete,group}、fail2ban、fail2ban/install、firewall、terminal/run、terminal/stream、sftp、audit）。
+- 路由全部集中在 `src/server/mod.rs`（`/api/bootstrap`、`/api/connect`、`/api/connect/trust`、`/api/disconnect`、servers、profiles、settings、settings/reset、dashboard、metrics、ssh、ssh/logins、users、users/{add,password,login,update,delete,group}、fail2ban、fail2ban/install、firewall、terminal/ws（WebSocket）、terminal/run、terminal/stream、terminal/input、sftp、audit）。
 - `bootstrap` 同时返回 `settings` 与 `paths`（profiles/audit/settings/knownHosts），连接页之前即可应用主题、密度与默认页面。
 - 中间件顺序：Host 校验 → 安全响应头 → 会话 Cookie → 请求体上限。
 - 会话：内存 `SessionStore`，随机 32 字节 sid 与 CSRF token，空闲 TTL 默认 12 小时；Cookie `HttpOnly; SameSite=Strict; Path=/`，HTTPS 场景可加 `Secure`。
 - 所有非 GET 请求校验 `X-CSRF-Token`，失败返回 400 `CSRF 校验失败，请刷新页面后重试`。
-- CSP：`default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`。
+- CSP：`default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`。
   样式允许内联是因为前端大量使用 `element.style` 做布局与进度显示；脚本仍只允许同源文件。
 - `Host` 头只接受回环地址/本机名（`--allow-remote` 时放宽），防 DNS rebinding。
 - 请求体上限 110 MiB（覆盖 100 MiB 上传 + multipart 开销）；所有响应带 `Cache-Control: no-store`。
@@ -135,7 +135,7 @@ cargo clippy --all-targets
 
 ## 9. 前端与桌面窗口
 
-- `webui/index.html` 单页 + `static/app.js`（原生 JS，无构建步骤）+ `static/style.css`。
+- `webui/index.html` 单页 + `static/app.js`（原生 JS，无构建步骤）+ `static/style.css`；终端额外加载 `static/vendor/xterm.css`、`xterm.js`、`addon-fit.js`（随 `include_dir!` 内嵌发布）。
 - 深色主题参考 GMSSH（`D:\Program Files\GMSSH`）：深灰背景、紫色主色、卡片化布局、左侧固定导航。
 - 启动台（连接前）：左侧栏固定“服务器 / 设置 / 关于”；服务器页仿极目「我的桌面」，卡片列表 + 搜索 + 分组筛选 + 添加/编辑/删除/连接；设置与关于无需连接即可访问。添加服务器弹窗默认用户名 `root`，底部按钮为 取消 / 保存 / 连接 / 保存并连接；直接连接已有服务器时只保留 取消 / 连接。
 - 连接后：新增独立服务器标签（列表标签保留）；连接标签隐藏“服务器/设置/关于”，只显示管理分组（主机：总览；SSH：SSH 管理/用户管理/命令终端/审计日志；防火墙：Fail2ban/防火墙；文件：文件管理）；点“服务器”标签才显示工作台入口。关闭标签页或断开后回到服务器列表并收起管理分组。`S.tab` 记录当前工作区，`syncShell()` 统一控制标签、连接卡、工作台与管理导航显隐。
@@ -143,8 +143,8 @@ cargo clippy --all-targets
 - 服务器卡片显示名称、`user@host:port`、分组/备注、连接状态、密钥标记与 CPU/内存/存储指标；已保存凭据的主机在启动时由后端 `spawn_auto_connect` 自动连接，前端每 10 秒刷新 `/api/servers`。连接弹窗复用原连接表单；添加/编辑模式可保存凭据，保存并连接会先持久化再连接。点“管理”会激活已有会话并打开连接标签，不重复弹窗。
 - 软件设置：主题（深色/浅色/跟随系统）、密度（舒适/紧凑）、默认打开页面、指标刷新间隔（5–60 秒）、用户列表是否显示系统账号；保存到 `settings.json`，`bootstrap` 时应用。浅色主题通过 `html.theme-light` 变量覆盖实现，密度通过 `body.density-compact` 缩小卡片/表格间距。
 - 连接页按“添加机器”的信息架构：机器名称/分组/备注、Host/端口、用户名/已保存配置、密码或密钥（密钥文本 + 口令）、TOFU。密钥方式下可粘贴 OpenSSH/PEM 文本，也可“上传密钥文件”读取进 textarea；保存时将 password/keyText/passphrase 写入 `secrets.json`。已有凭据时点“连接”不发弹窗，直接带 `profileName` 复用凭据。添加服务器弹窗默认用户名 `root`，底部为 取消/保存/连接/保存并连接；连接已有服务器时只保留 取消/连接。
-- 终端为内联提示符模式：`#term-output` 输出区 + `#term-prompt` + `#term-input`，无表单/执行按钮；回车提交，`↑/↓` 历史，`Ctrl+L` 清屏，`Ctrl+C` 清空当前输入；`bootstrap` 取 `whoami/hostname/PWD/HOME` 生成 `user@host:path$` 提示符，`cd` 通过远端 `pwd` 跟踪目录，其他命令在提示符工作目录下执行。CSS 去掉输入框 focus 边框/阴影。
-- 终端实时输出：`POST /api/terminal/stream` 返回 NDJSON 事件流（`data` 分片、`truncated`、`error`、`done`），后端 `ssh::exec::run_command_stream` 逐块转发 stdout/stderr（跨分片 UTF-8 安全解码、128 KiB 上限、仍等待远端退出码并写审计）；前端用 `fetch` + `ReadableStream` 逐块追加输出、运行中显示耗时并隐藏交互提示行，失败时显示退出码/错误信息。
+- 命令终端为常驻交互式 Shell：xterm.js 渲染 + `GET /api/terminal/ws`（WebSocket）。HTTP 层用 `session_middleware` 注入的会话查找 SSH 连接，校验 `Origin` 必须等于 `http://{Host}` 或 `https://{Host}`，按 `cols∈[20,400]`、`rows∈[5,200]` 调用 `Connection::open_shell`（`channel_open_session` → `request_pty("xterm-256color", cols, rows)` → `request_shell`）。服务端 `terminal_socket` 循环把 SSH `Data`/`ExtendedData` 以二进制帧发给浏览器，浏览器输入以 JSON `{"type":"input","data":...}`（≤16 KiB）写入 channel，`{"type":"resize","cols","rows"}` 调 `window_change`；Shell 退出/连接断开时关闭 WS 并写审计 `terminal.session`（成功/异常，目标=连接地址）。前端 `loadTerminal()` 创建 `Terminal` + `FitAddon`，通过 `FitAddon`/`ResizeObserver` 自适应并把行列同步给远端（`stty size` 一致），`onData` 发送 input，二进制帧直接 `term.write(Uint8Array)`；支持 ANSI 颜色/光标/全屏程序（alternate screen，top/vim/htop 等）、交互确认/密码（由远端 PTY 关闭回显）、Tab 补全、↑↓ 历史、Ctrl+C/Ctrl+D、鼠标选择、Ctrl+Shift+C/V 复制粘贴与“清空”按钮；页面切换或断开时 `closeTerminal()` 关闭 WS、ResizeObserver 并 `dispose`。CSP 已允许 `ws:` 同源连接；xterm 来自本地 vendor，无 CDN/外网请求。
+- 旧终端接口保留：`POST /api/terminal/run`、`POST /api/terminal/stream`（NDJSON：`start`/`data`/`truncated`/`error`/`done`，600 秒超时）与 `POST /api/terminal/input`（CSRF、≤16 KiB，会话表 `AppState.term_inputs`，响应体 `TerminalInputGuard` 清理）；`ssh::exec::run_command_stream` 仍负责单命令/流式命令，供旧接口使用；前端已不再调用。
 - Fail2ban Docker 修复：检测 `DOCKER-USER` 链存在时提示，`POST /api/fail2ban/docker-fix` 写入 `/etc/fail2ban/jail.d/guardshell-docker.local`（`banaction`/`banaction_allports` 指向 `DOCKER-USER`），`fail2ban-client -t` 校验失败回滚并重启服务；状态返回 `dockerFixed`，修复后按钮消失。
 - 防火墙持久化：iptables 后端检测 `netfilter-persistent`、`/etc/iptables`、`/etc/sysconfig/iptables`；缺失时返回 `persistReady=false` 并给出警告，`POST /api/firewall/persist` 自动安装 `iptables-persistent`（Debian）或 `iptables-services`（RHEL），再执行持久化保存。
 - 总览顶部主机卡（仿极目机器卡：主机名/连接/CPU/内存/存储进度条）每 8 秒刷新，页面切换时停止定时器；`navigate` 使用自增 epoch 丢弃已离开页面的延迟渲染，避免旧请求覆盖新页面。
@@ -179,7 +179,7 @@ cargo clippy --all-targets
   - 用户管理：列表、搜索、添加用户、改密、编辑描述/组、禁用与恢复登录、删除、新建用户组全部成功；
   - SSH 登录日志读取到成功事件并正确解析用户/IP/方式/时间；
   - SFTP 列表、新建目录、上传、编辑保存、重命名、下载、删除全部成功；
-  - 终端提示符 `user@host:path$`、whoami、cd/pwd、ls 内联执行正常，输入框无 focus 边框；审计记录累计、断开连接正常；
+  - 终端（xterm.js + WebSocket，WSL sshd）：`cd /tmp`/`export GSVAR=abc` 后 Shell 状态跨命令保留（`PWD=/tmp VAR=abc`）；ANSI 颜色正常；`read -p` 提示期间输入 `yes` 返回 `GOT:yes`；`read -s -p` 不回显敏感输入且正确读取；`sleep 30` 中 `Ctrl+C` 立即回提示符并继续执行后续命令；`cat` 中输入 `hello-cat`、`Ctrl+D` 结束并返回；Tab 补全 `echo `；`tput smcup` 进入 alternate screen 后正常返回 normal，`top` 正常显示进程列表并按 q 退出；终端随窗口 resize 从 137×41 调到 110×29 且 `stty size` 同步；清空后仅保留提示符行；离开终端再返回会重建会话；无 console error；
   - 软件设置：深色/浅色、舒适/紧凑即时生效；默认页面在下次连接时生效；隐藏系统账号后用户列表从 30 行过滤到 4 行并显示“显示 4 / 共 30”；恢复默认后回到深色/舒适/总览/8 秒；
   - 桌面窗口启动、页面加载、窗口缩放后 WebView 正确铺满；
   - 启动台：左侧仅 服务器/设置/关于，添加框默认 root 且 4 个按钮，保存并连接成功生成配置；
@@ -201,3 +201,4 @@ cargo clippy --all-targets
 - 未做多用户/多会话隔离：本工具假设单用户本机使用，会话共享同一进程状态。
 - 用户管理需要目标用户具备免密 sudo（创建/改密/删除/禁登）；系统用户不提供删除入口。
 - 登录日志依赖目标机 journald 或 `/var/log/auth.log` 的读取权限；无权限时界面提示为空而非报错。
+- 终端每个连接标签一个交互式 Shell，页面切换、刷新或断开即销毁 PTY；不提供 tmux/screen 级别的会话保持，也未做多标签 Shell 会话。

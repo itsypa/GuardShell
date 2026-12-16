@@ -514,7 +514,8 @@ td.actions .btn { margin-left: 6px; }
 }
 .term-input:focus { border: 0; box-shadow: none; background: transparent; padding: 0; }
 .term-input:disabled { opacity: .55; }
-.terminal.running .term-line { display: none; }
+.term-input::placeholder { color: #777783; }
+.terminal.running .term-prompt { display: none; }
 .term-status { color: var(--muted); }
 .term-status.ok { color: var(--success); }
 .term-status.bad { color: var(--danger); }
@@ -523,6 +524,23 @@ td.actions .btn { margin-left: 6px; }
 .term-dots i:nth-child(2) { background: #febc2e; }
 .term-dots i:nth-child(3) { background: #28c840; }
 .term-err { color: #ff9d95; }
+.term-container {
+  flex: 1;
+  min-height: 0;
+  padding: 8px 8px 10px 12px;
+  background: #0d0d0f;
+  overflow: hidden;
+}
+.term-container .xterm {
+  height: 100%;
+}
+.term-container .xterm-viewport {
+  background-color: #0d0d0f !important;
+  scrollbar-color: #3a3a46 #0d0d0f;
+}
+.term-container .xterm-screen {
+  height: 100%;
+}
 
 /* ---------------------------------------------------------------- 文件管理 */
 

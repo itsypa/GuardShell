@@ -86,10 +86,11 @@ pub async fn run_command_stream(
     max_output: usize,
     timeout: Duration,
     events: mpsc::Sender<StreamEvent>,
+    mut input: mpsc::Receiver<Vec<u8>>,
 ) -> Result<StreamResult, ExecError> {
     match tokio::time::timeout(
         timeout,
-        run_stream_inner(handle, command, max_output, events),
+        run_stream_inner(handle, command, max_output, events, &mut input),
     )
     .await
     {
@@ -133,8 +134,13 @@ async fn run_stream_inner(
     command: &str,
     max_output: usize,
     events: mpsc::Sender<StreamEvent>,
+    input: &mut mpsc::Receiver<Vec<u8>>,
 ) -> Result<StreamResult, ExecError> {
     let mut channel: Channel<russh::client::Msg> = handle.channel_open_session().await?;
+    // 分配伪终端，让 sudo、read、确认提示等需要 TTY/stdin 的交互命令正常工作。
+    channel
+        .request_pty(true, "xterm-256color", 140, 40, 0, 0, &[])
+        .await?;
     channel.exec(true, command).await?;
 
     let mut output: Vec<u8> = Vec::new();
@@ -143,7 +149,26 @@ async fn run_stream_inner(
     let mut truncated = false;
     let mut status: Option<u32> = None;
 
-    while let Some(msg) = channel.wait().await {
+    loop {
+        // 同时等待远端输出和前端输入的交互数据；输入通道关闭意味着
+        // 浏览器已离开终端页面，此时主动结束远端命令，避免无人值守等待。
+        let msg = tokio::select! {
+            maybe = input.recv() => {
+                match maybe {
+                    Some(data) => {
+                        if !data.is_empty() {
+                            channel.data(data.as_slice()).await?;
+                        }
+                        continue;
+                    }
+                    None => {
+                        return Err(ExecError::Transport("终端会话已关闭".into()));
+                    }
+                }
+            }
+            msg = channel.wait() => msg,
+        };
+        let Some(msg) = msg else { break };
         match msg {
             ChannelMsg::Data { data } => {
                 forward_stream_chunk(

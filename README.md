@@ -16,7 +16,7 @@
 | Fail2ban | 未安装时提供“安装并启用”（自动识别 apt/dnf/yum/zypper/apk 并启动服务）；状态与 jail 列表、封禁/解封、解封全部、参数调整、白名单增删；Docker 环境可一键把封禁动作切到 DOCKER-USER 链 |
 | 防火墙 | 识别 firewalld / ufw / iptables；封禁/放行 IP、开放端口、规则列表；iptables 可安装 persistent 组件并保存当前规则，避免重启丢失 |
 | 文件管理 | SFTP 浏览、上传、下载、在线编辑、重命名、删除、新建目录 |
-| 命令终端 | MobaXterm / OrcaTerm 风格内联终端：提示符、回车执行、↑↓ 历史、Ctrl+L 清屏、`cd`/`pwd` 目录跟踪，命令输出实时流式显示（stdout/stderr 边执行边刷新，含运行计时），超时与输出上限保护 |
+| 命令终端 | 基于 xterm.js + WebSocket 的常驻交互式 Shell（SSH PTY，xterm-256color）：完整 ANSI 颜色、光标与全屏程序（top/vim/htop 等）、交互确认与密码输入、Tab 补全、↑↓ 历史、Ctrl+C/Ctrl+D、窗口自适应（同步 stty 行列）、复制粘贴、清空；支持中文输入 |
 | 审计日志 | 所有敏感操作落盘，界面可查最近记录 |
 | 设置 | 打开软件即可使用：深色/浅色/跟随系统、舒适/紧凑密度、默认打开页面、指标刷新间隔、是否显示系统账号 |
 | 关于 | 版本、技术栈、安全模型、本机数据路径 |
@@ -77,7 +77,7 @@ src/
   store/                  连接配置、凭据（secrets.json, 0600）、软件设置与审计日志
   webui/                  内嵌前端资源（include_dir）
   ui/                     wry + tao 桌面窗口
-webui/                    前端源码（HTML/CSS/JS，无框架）
+webui/                    前端源码（HTML/CSS/JS，无框架；vendor/ 内置 xterm.js 与 fit addon）
 ```
 
 ## 开发与验证

@@ -198,18 +198,31 @@ impl Connection {
         &self,
         command: &str,
         max_output: usize,
+        timeout: std::time::Duration,
         events: tokio::sync::mpsc::Sender<super::exec::StreamEvent>,
+        input: tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) -> Result<super::exec::StreamResult, super::exec::ExecError> {
         self.touch();
         let mut handle = self.handle.lock().await;
-        super::exec::run_command_stream(
-            &mut handle,
-            command,
-            max_output,
-            self.operation_timeout,
-            events,
-        )
-        .await
+        super::exec::run_command_stream(&mut handle, command, max_output, timeout, events, input)
+            .await
+    }
+
+    /// 打开一个持久交互式 shell（xterm-256color PTY）。调用方负责驱动
+    /// `ChannelMsg` 并在会话结束时丢弃 channel。
+    pub async fn open_shell(
+        &self,
+        cols: u32,
+        rows: u32,
+    ) -> Result<russh::Channel<client::Msg>, super::exec::ExecError> {
+        self.touch();
+        let handle = self.handle.lock().await;
+        let channel = handle.channel_open_session().await?;
+        channel
+            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
+            .await?;
+        channel.request_shell(false).await?;
+        Ok(channel)
     }
 
     /// 打开一个 SFTP 子系统会话。

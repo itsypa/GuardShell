@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartRejection;
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Multipart, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -21,7 +22,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine;
-use futures_util::stream;
+use futures_util::{stream, SinkExt, StreamExt};
 use include_dir::{include_dir, Dir};
 use percent_encoding::{percent_encode, NON_ALPHANUMERIC};
 use serde::de::DeserializeOwned;
@@ -84,6 +85,8 @@ pub struct AppState {
     pub secrets: Arc<SecretStore>,
     pub settings: Arc<SettingsStore>,
     pub audit: Arc<AuditLog>,
+    /// 正在运行的交互式终端命令输入通道，键为 `会话ID:终端令牌`。
+    pub term_inputs: Arc<StdMutex<HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>>,
 }
 
 impl AppState {
@@ -110,6 +113,7 @@ impl AppState {
             secrets,
             settings,
             audit,
+            term_inputs: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 }
@@ -501,6 +505,8 @@ impl Server {
             .route("/api/firewall/persist", post(firewall_persist))
             .route("/api/terminal/run", post(terminal_run))
             .route("/api/terminal/stream", post(terminal_stream))
+            .route("/api/terminal/input", post(terminal_input))
+            .route("/api/terminal/ws", get(terminal_ws))
             .route("/api/sftp/list", get(sftp_list))
             .route("/api/sftp/view", get(sftp_view))
             .route("/api/sftp/download", get(sftp_download))
@@ -530,7 +536,7 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -2221,11 +2227,161 @@ async fn firewall_port(
 // ---------------------------------------------------------------- 终端
 
 const TERMINAL_MAX_OUTPUT: usize = 128 << 10;
+/// 交互式终端命令的最长运行时间（用户输入与确认需要足够时间）。
+const TERMINAL_TIMEOUT: Duration = Duration::from_secs(600);
+const TERMINAL_INPUT_MAX: usize = 16 << 10;
 
 #[derive(Deserialize)]
 struct CommandRequest {
     #[serde(default)]
     command: String,
+}
+
+#[derive(Deserialize)]
+struct TerminalWsQuery {
+    cols: Option<u32>,
+    rows: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct TerminalClientMsg {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    data: Option<String>,
+    cols: Option<u32>,
+    rows: Option<u32>,
+}
+
+/// 交互式终端：WebSocket 承载二进制 PTY 输出与 JSON 控制帧。
+/// 客户端 -> 服务端：`{"type":"input","data":"…"}`、
+/// `{"type":"resize","cols":120,"rows":32}`。
+/// 服务端 -> 客户端：二进制帧为 PTY 原始字节；文本帧仅用于
+/// `{"type":"error","message":"…"}` 控制消息。
+async fn terminal_ws(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+    Query(query): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_http = format!("http://{host}");
+    let expected_https = format!("https://{host}");
+    if origin.is_empty() || (origin != expected_http && origin != expected_https) {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: "非法的 WebSocket 来源".into(),
+            code: Some("forbidden_origin"),
+        });
+    }
+    let conn = connection_for(&state, &sess).await?;
+    let cols = query.cols.unwrap_or(120).clamp(20, 400);
+    let rows = query.rows.unwrap_or(32).clamp(5, 200);
+    let channel = conn
+        .open_shell(cols, rows)
+        .await
+        .map_err(|e| ApiError::internal(format!("打开交互终端失败：{e}")))?;
+    Ok(ws
+        .max_message_size(1 << 20)
+        .on_upgrade(move |socket| terminal_socket(socket, channel, state, sess, conn)))
+}
+
+async fn terminal_socket(
+    socket: WebSocket,
+    mut channel: russh::Channel<russh::client::Msg>,
+    state: AppState,
+    sess: Arc<Session>,
+    conn: Arc<Connection>,
+) {
+    let (mut tx, mut rx) = socket.split();
+    let mut outcome = "已结束";
+    'outer: loop {
+        tokio::select! {
+            msg = channel.wait() => {
+                match msg {
+                    Some(russh::ChannelMsg::Data { data }) => {
+                        if tx.send(WsMessage::Binary(data)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Some(russh::ChannelMsg::ExtendedData { data, .. }) => {
+                        if tx.send(WsMessage::Binary(data)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Some(russh::ChannelMsg::Eof)
+                    | Some(russh::ChannelMsg::Close)
+                    | Some(russh::ChannelMsg::ExitStatus { .. })
+                    | None => break 'outer,
+                    _ => {}
+                }
+            }
+            incoming = rx.next() => {
+                match incoming {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        let Ok(msg) = serde_json::from_str::<TerminalClientMsg>(&text) else {
+                            continue;
+                        };
+                        match msg.kind.as_str() {
+                            "input" => {
+                                let data = msg.data.unwrap_or_default();
+                                if data.len() > TERMINAL_INPUT_MAX {
+                                    continue;
+                                }
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                if channel.data_bytes(data.into_bytes()).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
+                            "resize" => {
+                                let cols = msg.cols.unwrap_or(120).clamp(20, 400);
+                                let rows = msg.rows.unwrap_or(32).clamp(5, 200);
+                                if channel.window_change(cols, rows, 0, 0).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        if data.len() <= TERMINAL_INPUT_MAX
+                            && channel.data_bytes(data.to_vec()).await.is_err()
+                        {
+                            break 'outer;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break 'outer,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => {
+                        outcome = "连接异常";
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    record(
+        &state,
+        &sess,
+        Some(&conn),
+        "terminal.session",
+        &conn.target,
+        if outcome == "连接异常" {
+            "异常"
+        } else {
+            "成功"
+        },
+    );
 }
 
 async fn terminal_run(
@@ -2269,7 +2425,8 @@ async fn terminal_run(
 }
 
 /// 终端实时输出：POST 请求携带命令，响应为 NDJSON 事件流。
-/// 事件类型：`{"type":"data","stream":"stdout|stderr","text":"…"}`、
+/// 事件类型：`{"type":"start","session":"…"}`、
+/// `{"type":"data","stream":"stdout|stderr","text":"…"}`、
 /// `{"type":"truncated"}`、`{"type":"error","message":"…"}`、
 /// `{"type":"done","failed":false,"truncated":false,"exitStatus":0}`。
 async fn terminal_stream(
@@ -2288,7 +2445,18 @@ async fn terminal_stream(
         return Err(ApiError::bad("命令过长（最多 4096 字符）"));
     }
 
+    // 为本次终端命令分配交互令牌，前端通过 /api/terminal/input 向命令
+    // 的 stdin 写入响应（sudo 密码、y/n 确认、read 输入等）。
+    let term_token = new_token();
+    let input_key = format!("{}:{}", sess.id, term_token);
+    let (input_tx, input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+    {
+        let mut inputs = state.term_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        inputs.insert(input_key.clone(), input_tx);
+    }
+
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<String>(64);
+    let _ = line_tx.try_send(json!({"type": "start", "session": term_token}).to_string() + "\n");
     let task_state = state.clone();
     let task_sess = sess.clone();
     let task_conn = conn.clone();
@@ -2320,7 +2488,13 @@ async fn terminal_stream(
         });
 
         let result = task_conn
-            .run_stream(&task_cmd, TERMINAL_MAX_OUTPUT, ev_tx)
+            .run_stream(
+                &task_cmd,
+                TERMINAL_MAX_OUTPUT,
+                TERMINAL_TIMEOUT,
+                ev_tx,
+                input_rx,
+            )
             .await;
         let truncated = forward.await.unwrap_or(false);
 
@@ -2360,10 +2534,26 @@ async fn terminal_stream(
         );
     });
 
-    let body_stream = stream::unfold(line_rx, |mut rx| async move {
+    // 客户端断开或正常结束时移除输入通道；输入通道关闭也会中止远端命令。
+    struct TerminalInputGuard {
+        inputs: Arc<StdMutex<HashMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>>>,
+        key: String,
+    }
+    impl Drop for TerminalInputGuard {
+        fn drop(&mut self) {
+            if let Ok(mut inputs) = self.inputs.lock() {
+                inputs.remove(&self.key);
+            }
+        }
+    }
+    let guard = TerminalInputGuard {
+        inputs: state.term_inputs.clone(),
+        key: input_key,
+    };
+    let body_stream = stream::unfold((line_rx, guard), |(mut rx, guard)| async move {
         rx.recv()
             .await
-            .map(|line| (Ok::<Bytes, std::io::Error>(Bytes::from(line)), rx))
+            .map(|line| (Ok::<Bytes, std::io::Error>(Bytes::from(line)), (rx, guard)))
     });
     Response::builder()
         .status(StatusCode::OK)
@@ -2372,6 +2562,44 @@ async fn terminal_stream(
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(body_stream))
         .map_err(|e| ApiError::internal(format!("构建终端输出流失败: {e}")))
+}
+
+#[derive(Deserialize)]
+struct TerminalInputRequest {
+    #[serde(default)]
+    session: String,
+    #[serde(default)]
+    data: String,
+}
+
+/// 向正在运行的终端命令写入输入。前端回车提交一行文本，或发送 Ctrl+C
+/// (`\u{3}`)、Ctrl+D (`\u{4}`)、Tab 等控制字符。
+async fn terminal_input(
+    State(state): State<AppState>,
+    Extension(sess): Extension<Arc<Session>>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<TerminalInputRequest>,
+) -> ApiResult {
+    require_csrf(&sess, &headers)?;
+    if req.session.is_empty() {
+        return Err(ApiError::bad("终端会话无效"));
+    }
+    if req.data.len() > TERMINAL_INPUT_MAX {
+        return Err(ApiError::bad("终端输入过长"));
+    }
+    let key = format!("{}:{}", sess.id, req.session);
+    let sender = {
+        let inputs = state.term_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        inputs.get(&key).cloned()
+    };
+    let Some(sender) = sender else {
+        return Err(ApiError::bad("终端会话不存在或已结束"));
+    };
+    sender
+        .send(req.data.into_bytes())
+        .await
+        .map_err(|_| ApiError::bad("终端会话已结束"))?;
+    Ok(Json(json!({"ok": true})))
 }
 
 // ---------------------------------------------------------------- SFTP

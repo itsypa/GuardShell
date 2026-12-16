@@ -337,6 +337,7 @@ function navigate(route, force = false) {
   if (MANAGEMENT_ROUTES.has(route)) S.lastManageRoute = route;
   if (!force && S.route === route) return;
   if (location.hash !== `#/${route}`) history.replaceState(null, '', `#/${route}`);
+  closeTerminal();
   S.route = route;
   S.epoch = (S.epoch || 0) + 1;
   const epoch = S.epoch;
@@ -1911,284 +1912,161 @@ async function editFile(path) {
 
 /* ---------------------------------------------------------------- 终端 */
 
-const termState = {
-  lines: [],
-  history: [],
-  cursor: 0,
-  cwd: '',
-  home: '',
-  user: '',
-  host: '',
-  busy: false,
-  ready: false,
-};
+let terminalSession = null;
 
-function stripAnsi(text) {
-  return String(text || '').replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, '');
-}
-
-function termPath() {
-  const home = termState.home;
-  const cwd = termState.cwd || '~';
-  if (!home) return cwd;
-  if (cwd === home) return '~';
-  if (cwd.startsWith(home + '/')) return '~' + cwd.slice(home.length);
-  return cwd;
-}
-
-function termPromptText() {
-  const path = termPath();
-  return `${termState.user || 'user'}@${termState.host || 'host'}:${path}${termState.user === 'root' ? '#' : '$'}`;
-}
-
-function renderTermPrompt() {
-  const el = $('#term-prompt');
-  if (!el) return;
-  const path = termPath();
-  el.innerHTML = `${esc(termState.user || 'user')}@${esc(termState.host || 'host')}:<span class="term-path">${esc(path)}</span>${termState.user === 'root' ? '#' : '$'}`;
+function closeTerminal() {
+  const session = terminalSession;
+  terminalSession = null;
+  if (!session) return;
+  try { if (session.ws) session.ws.close(); } catch {}
+  try { if (session.resizeObserver) session.resizeObserver.disconnect(); } catch {}
+  try { window.removeEventListener('resize', session.onWindowResize); } catch {}
+  try { if (session.term) session.term.dispose(); } catch {}
 }
 
 async function loadTerminal(epoch = S.epoch) {
   const target = S.connection ? S.connection.target : '';
   if (epoch !== S.epoch) return;
+  closeTerminal();
+  if (!window.Terminal || !window.FitAddon || !window.FitAddon.FitAddon) {
+    $('#view').innerHTML = banner('bad', '终端组件不可用', '未能加载本地 xterm.js 资源，请重新构建或刷新页面。');
+    return;
+  }
   $('#view').innerHTML = `
     <div class="terminal">
       <div class="terminal-head">
-        <span class="row"><span class="term-dots"><i></i><i></i><i></i></span> 命令终端 · <span class="mono">${esc(target)}</span> <span id="term-status" class="term-status">正在准备…</span></span>
+        <span class="row"><span class="term-dots"><i></i><i></i><i></i></span> 命令终端 · <span class="mono">${esc(target)}</span> <span id="term-status" class="term-status">正在连接…</span></span>
         <span class="row">
-          <span class="muted tiny">回车执行 · ↑↓ 历史 · Ctrl+L 清屏</span>
+          <span class="muted tiny">交互式 Shell · 支持 sudo/确认/全屏程序 · Ctrl+Shift+C/V 复制粘贴</span>
           <button id="term-clear" class="btn tiny ghost">清空</button>
         </span>
       </div>
-      <div class="term-scroll" id="term-scroll">
-        <pre id="term-output" class="term-output"></pre>
-        <div class="term-line">
-          <span id="term-prompt" class="term-prompt">user@host:~$</span>
-          <input id="term-input" class="term-input" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
-        </div>
-      </div>
+      <div id="term-container" class="term-container"></div>
     </div>`;
-
-  termState.lines = [];
-  termState.history = [];
-  termState.cursor = 0;
-  const output = $('#term-output');
-  const scroll = $('#term-scroll');
-  const input = $('#term-input');
   const status = $('#term-status');
-  const box = $('#view .terminal');
-  const render = () => {
-    output.textContent = termState.lines.join('');
-    scroll.scrollTop = scroll.scrollHeight;
-  };
+  const container = $('#term-container');
   const setStatus = (text, cls = '') => {
     status.textContent = text;
     status.className = 'term-status ' + cls;
   };
-  render();
-  $('#term-clear').onclick = () => {
-    termState.lines = [];
-    render();
-    input.focus();
+  const term = new window.Terminal({
+    cursorBlink: true,
+    cursorStyle: 'bar',
+    fontSize: 13.5,
+    fontFamily: "'Cascadia Mono', 'JetBrains Mono', Consolas, 'Noto Sans Mono', monospace",
+    lineHeight: 1.15,
+    scrollback: 8000,
+    allowTransparency: false,
+    theme: {
+      background: '#0d0d0f',
+      foreground: '#e4e4ec',
+      cursor: '#7ee2a8',
+      cursorAccent: '#0d0d0f',
+      selectionBackground: '#3b4a6b',
+      black: '#1c1c22', red: '#ff6b6b', green: '#7ee2a8', yellow: '#f5c76b',
+      blue: '#7fb4ff', magenta: '#c792ea', cyan: '#6fd3e0', white: '#d6d6dc',
+      brightBlack: '#6b6b78', brightRed: '#ff8f8f', brightGreen: '#9bf0bd', brightYellow: '#ffd98a',
+      brightBlue: '#a3c9ff', brightMagenta: '#dcb2f5', brightCyan: '#93e6ef', brightWhite: '#f4f4fa',
+    },
+  });
+  const fit = new window.FitAddon.FitAddon();
+  term.loadAddon(fit);
+  term.open(container);
+  const safeFit = () => {
+    try { fit.fit(); } catch {}
   };
+  safeFit();
+  requestAnimationFrame(safeFit);
 
-  const exec = async (command) => api('/api/terminal/run', { method: 'POST', body: { command } });
-  const append = (text) => {
-    const clean = stripAnsi(text);
-    if (!clean) return;
-    termState.lines.push(clean.endsWith('\n') ? clean : clean + '\n');
-    if (termState.lines.length > 500) termState.lines = termState.lines.slice(-400);
-    render();
-  };
-  // 流式输出直接追加分片，不强制补换行（否则会打断进度条/慢速输出）。
-  const appendChunk = (text) => {
-    const clean = stripAnsi(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    if (!clean) return;
-    termState.lines.push(clean);
-    if (termState.lines.length > 1200) termState.lines = termState.lines.slice(-900);
-    render();
-  };
-  const ensureNewline = () => {
-    const last = termState.lines[termState.lines.length - 1];
-    if (last && !last.endsWith('\n')) {
-      termState.lines.push('\n');
-      render();
-    }
-  };
-
-  // 以 NDJSON 流读取 /api/terminal/stream：命令执行过程中边收边显示。
-  const streamExec = async (command, onData) => {
-    const headers = { 'Content-Type': 'application/json' };
-    if (S.csrf) headers['X-CSRF-Token'] = S.csrf;
-    const res = await fetch('/api/terminal/stream', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers,
-      body: JSON.stringify({ command }),
-    });
-    if (!res.ok) {
-      let message = `请求失败（HTTP ${res.status}）`;
-      try {
-        const data = await res.json();
-        if (data && data.error) message = data.error;
-      } catch {}
-      throw new Error(message);
-    }
-    if (!res.body) throw new Error('当前环境不支持流式响应');
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let done = null;
-    const handleLine = (line) => {
-      const text = line.trim();
-      if (!text) return;
-      let event;
-      try {
-        event = JSON.parse(text);
-      } catch {
-        return;
-      }
-      if (event.type === 'data') {
-        onData(event.stream, event.text || '');
-      } else if (event.type === 'error') {
-        appendChunk(`\n[错误] ${event.message || '执行失败'}\n`);
-      } else if (event.type === 'done') {
-        done = event;
-      }
-    };
-    for (;;) {
-      const { value, done: eof } = await reader.read();
-      if (eof) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        handleLine(buffer.slice(0, idx));
-        buffer = buffer.slice(idx + 1);
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) handleLine(buffer);
-    return done || { failed: true, output: '' };
-  };
-
-  // 读取当前用户、主机名、目录，用于构造 MobaXterm/OrcaTerm 风格的提示符。
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const url = `${proto}//${location.host}/api/terminal/ws?cols=${term.cols || 120}&rows=${term.rows || 32}`;
+  let ws;
   try {
-    const boot = await exec(`printf '%s\\n' "$(whoami)" "$(hostname -s)" "$PWD" "$HOME"`);
-    const parts = stripAnsi(boot.output || '').trim().split('\n');
-    termState.user = (parts[0] || '').trim() || 'user';
-    termState.host = (parts[1] || '').trim() || 'host';
-    termState.cwd = (parts[2] || '').trim();
-    termState.home = (parts[3] || '').trim() || termState.cwd;
-    termState.ready = true;
-    input.disabled = false;
-    renderTermPrompt();
-    setStatus('就绪', 'ok');
-    append(`GuardShell 终端 · ${target}\n提示：命令以当前登录用户身份执行；需要 root 权限请使用 sudo。\n\n`);
-    input.focus();
+    ws = new WebSocket(url);
   } catch (err) {
-    setStatus('初始化失败', 'bad');
-    append(`[错误] 无法读取终端环境：${err.message}\n`);
-    termState.ready = true;
-    input.disabled = false;
-    renderTermPrompt();
+    setStatus('连接失败', 'bad');
+    term.write(`\r\n\x1b[31m[错误] 无法创建终端连接：${err.message}\x1b[0m\r\n`);
+    return;
   }
-
-  const runCommand = async (command) => {
-    if (termState.busy) return;
-    termState.busy = true;
-    input.disabled = true;
-    box.classList.add('running');
-    const startedAt = Date.now();
-    setStatus('执行中 0.0s');
-    const timer = setInterval(() => {
-      setStatus(`执行中 ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
-    }, 100);
-    const promptText = termPromptText();
-    termState.lines.push(`${promptText} ${command}\n`);
-    render();
-    let failed = false;
-    try {
-      if (command === 'clear') {
-        termState.lines = [];
-        render();
-      } else if (command === 'cd' || command.startsWith('cd ')) {
-        const arg = command.slice(2).trim();
-        const target = arg || termState.home || '~';
-        const res = await exec(`cd ${shQuote(termState.cwd || '~')} && cd ${target} && pwd`);
-        const out = stripAnsi(res.output || '').trim();
-        if (res.failed) {
-          append(out || '[错误] 切换目录失败\n');
-          failed = true;
-        } else {
-          const lines = out.split('\n').filter(Boolean);
-          const dir = lines.length ? lines[lines.length - 1].trim() : '';
-          if (dir) termState.cwd = dir;
-          if (arg === '-') append(out + '\n');
-        }
-      } else {
-        const wrapped = `cd ${shQuote(termState.cwd || '~')} && ${command}`;
-        const res = await streamExec(wrapped, (_stream, text) => appendChunk(text));
-        failed = !!res.failed;
-        ensureNewline();
-        if (failed && res.exitStatus !== null && res.exitStatus !== undefined) {
-          appendChunk(`[命令退出码 ${res.exitStatus}]\n`);
-        }
-      }
-    } catch (err) {
-      append(`[错误] ${err.message}\n`);
-      failed = true;
-    } finally {
-      clearInterval(timer);
-      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
-      termState.busy = false;
-      input.disabled = false;
-      box.classList.remove('running');
-      renderTermPrompt();
-      setStatus(`${failed ? '失败' : '完成'} · ${elapsed}s`, failed ? 'bad' : 'ok');
-      input.focus();
-      scroll.scrollTop = scroll.scrollHeight;
+  ws.binaryType = 'arraybuffer';
+  const sendInput = (data) => {
+    if (ws.readyState === WebSocket.OPEN && data) {
+      ws.send(JSON.stringify({ type: 'input', data }));
     }
   };
-
-  input.onkeydown = (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      const command = input.value.trim();
-      input.value = '';
-      if (!command) {
-        termState.lines.push(`${termPromptText()} \n`);
-        render();
-        return;
-      }
-      termState.history.push(command);
-      termState.cursor = termState.history.length;
-      runCommand(command);
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (!termState.history.length) return;
-      termState.cursor = Math.max(0, termState.cursor - 1);
-      input.value = termState.history[termState.cursor] || '';
-    } else if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      termState.cursor = Math.min(termState.history.length, termState.cursor + 1);
-      input.value = termState.history[termState.cursor] || '';
-    } else if (e.key === 'l' && e.ctrlKey) {
-      e.preventDefault();
-      termState.lines = [];
-      render();
-    } else if (e.key === 'c' && e.ctrlKey) {
-      e.preventDefault();
-      termState.lines.push(`${termPromptText()} ${input.value}^C\n`);
-      input.value = '';
-      render();
+  const sendResize = () => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
     }
   };
+  const resizeObserver = new ResizeObserver(() => {
+    const before = `${term.cols}x${term.rows}`;
+    safeFit();
+    if (before !== `${term.cols}x${term.rows}`) sendResize();
+  });
+  resizeObserver.observe(container);
+  const onWindowResize = () => {
+    const before = `${term.cols}x${term.rows}`;
+    safeFit();
+    if (before !== `${term.cols}x${term.rows}`) sendResize();
+  };
+  window.addEventListener('resize', onWindowResize);
 
-  scroll.onclick = () => input.focus();
-}
+  terminalSession = { ws, term, resizeObserver, onWindowResize };
 
-function shQuote(text) {
-  return `'${String(text).replace(/'/g, `'\\''`)}'`;
+  ws.onopen = () => {
+    if (!terminalSession || terminalSession.ws !== ws) return;
+    setStatus('已连接', 'ok');
+    safeFit();
+    sendResize();
+    term.focus();
+  };
+  ws.onmessage = (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      term.write(new Uint8Array(event.data));
+    } else if (typeof event.data === 'string') {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'error' && msg.message) {
+          term.write(`\r\n\x1b[31m[错误] ${msg.message}\x1b[0m\r\n`);
+        }
+      } catch {}
+    }
+  };
+  ws.onerror = () => {
+    if (!terminalSession || terminalSession.ws !== ws) return;
+    setStatus('连接错误', 'bad');
+  };
+  ws.onclose = (event) => {
+    if (!terminalSession || terminalSession.ws !== ws) return;
+    setStatus('已断开', 'bad');
+    const reason = event && event.reason ? ` (${event.reason})` : '';
+    term.write(`\r\n\x1b[31m[终端连接已关闭${reason}]\x1b[0m\r\n`);
+  };
+  term.onData((data) => sendInput(data));
+  term.onResize(() => sendResize());
+  term.attachCustomKeyEventHandler((event) => {
+    if (event.type !== 'keydown') return true;
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'c') {
+      const selected = term.getSelection();
+      if (selected) navigator.clipboard.writeText(selected).catch(() => {});
+      return false;
+    }
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'v') {
+      navigator.clipboard.readText().then(sendInput).catch(() => {});
+      return false;
+    }
+    return true;
+  });
+  $('#term-clear').onclick = () => {
+    term.clear();
+    term.focus();
+  };
+  container.addEventListener('mousedown', () => setTimeout(() => term.focus(), 0));
+
+  term.write(`GuardShell 交互终端 · ${target}\r\n提示：当前为登录用户的常驻 Shell；需要 root 权限请使用 sudo。\r\n\r\n`);
+  setStatus('正在连接…');
+  term.focus();
 }
 
 /* ---------------------------------------------------------------- 审计 */
